@@ -464,16 +464,17 @@ func (b *Bind) maybeRotate(keys EpochKeys) {
 	if b.rotationsWithoutRx.Load() >= 2 {
 		return
 	}
-	// Hard cap per epoch: bounds the number of short-lived 5-tuples.
-	if b.rotationEpoch.Load() == keys.EpochID && int(b.epochRotations.Load()) >= b.cfg.MaxRotationsPerEpoch {
-		return
-	}
 	b.rotateAndSwitch(keys)
 }
 
 // rotateAndSwitch performs one emergency rotation and moves to the next
 // mimic personality. It returns false if another rotation is in flight.
 func (b *Bind) rotateAndSwitch(keys EpochKeys) bool {
+	// Hard cap per epoch: bounds the number of short-lived 5-tuples, no
+	// matter which trigger (stall watchdog or FSM metrics) asked.
+	if b.rotationEpoch.Load() == keys.EpochID && int(b.epochRotations.Load()) >= b.cfg.MaxRotationsPerEpoch {
+		return false
+	}
 	if !b.rotating.CompareAndSwap(false, true) {
 		return false
 	}
