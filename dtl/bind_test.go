@@ -137,9 +137,10 @@ func TestBindReplay(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a.mu.Lock()
-	udp := a.udp
-	a.mu.Unlock()
+	uc := udpCarrier(t, a)
+	uc.mu.Lock()
+	udp := uc.udp
+	uc.mu.Unlock()
 	if _, err := udp.WriteToUDPAddrPort(first, dst); err != nil {
 		t.Fatal(err)
 	}
@@ -214,9 +215,10 @@ func TestParseEndpointErrors(t *testing.T) {
 
 func readRaw(t *testing.T, b *Bind, timeout time.Duration) []byte {
 	t.Helper()
-	b.mu.Lock()
-	udp := b.udp
-	b.mu.Unlock()
+	uc := udpCarrier(t, b)
+	uc.mu.Lock()
+	udp := uc.udp
+	uc.mu.Unlock()
 	if udp == nil {
 		t.Fatal("bind is not open")
 	}
@@ -237,9 +239,10 @@ func TestProbeDefense(t *testing.T) {
 	cli := NewBind(testSecret(), testBindConfig())
 	openTestBind(t, cli)
 
-	cli.mu.Lock()
-	udp := cli.udp
-	cli.mu.Unlock()
+	uc := udpCarrier(t, cli)
+	uc.mu.Lock()
+	udp := uc.udp
+	uc.mu.Unlock()
 	garbage := bytes.Repeat([]byte{0xde, 0xad, 0xbe, 0xef}, 4)
 	if _, err := udp.WriteToUDPAddrPort(garbage, netip.MustParseAddrPort(fmt.Sprintf("127.0.0.1:%d", port))); err != nil {
 		t.Fatal(err)
@@ -269,9 +272,10 @@ func TestProbeDefenseDisabled(t *testing.T) {
 	cli := NewBind(testSecret(), testBindConfig())
 	openTestBind(t, cli)
 
-	cli.mu.Lock()
-	udp := cli.udp
-	cli.mu.Unlock()
+	uc := udpCarrier(t, cli)
+	uc.mu.Lock()
+	udp := uc.udp
+	uc.mu.Unlock()
 	garbage := bytes.Repeat([]byte{0xde, 0xad}, 8)
 	if _, err := udp.WriteToUDPAddrPort(garbage, netip.MustParseAddrPort(fmt.Sprintf("127.0.0.1:%d", port))); err != nil {
 		t.Fatal(err)
@@ -292,9 +296,10 @@ func TestProbeDefenseRateLimit(t *testing.T) {
 	cli := NewBind(testSecret(), testBindConfig())
 	openTestBind(t, cli)
 
-	cli.mu.Lock()
-	udp := cli.udp
-	cli.mu.Unlock()
+	uc := udpCarrier(t, cli)
+	uc.mu.Lock()
+	udp := uc.udp
+	uc.mu.Unlock()
 	dst := netip.MustParseAddrPort(fmt.Sprintf("127.0.0.1:%d", port))
 	for i := 0; i < 5; i++ {
 		if _, err := udp.WriteToUDPAddrPort([]byte("garbage-probe-payload"), dst); err != nil {
@@ -319,6 +324,8 @@ func TestDecoyBurstBeforeHandshake(t *testing.T) {
 	b := NewBind(testSecret(), testBindConfig())
 	openTestBind(t, a)
 	a.initPending.Store(false)
+	a.lastEpoch.Store(a.cache.currentKeys(time.Now()).EpochID)
+	a.hasEpoch.Store(true)
 	portB := openTestBind(t, b)
 	ep := endpointFor(t, b, portB)
 
@@ -384,41 +391,53 @@ func TestSourcePortHoppingRoundTrip(t *testing.T) {
 	}
 }
 
+func udpCarrier(t *testing.T, b *Bind) *UDPCarrier {
+	t.Helper()
+	c, ok := b.carrier.(*UDPCarrier)
+	if !ok {
+		t.Fatal("bind does not use a UDP carrier")
+	}
+	return c
+}
+
 func TestSocketRotationRetiresOldSockets(t *testing.T) {
 	cfg := testBindConfig()
 	cfg.SourcePortHopping = true
 	a := NewBind(testSecret(), cfg)
 	openTestBind(t, a)
+	uc := udpCarrier(t, a)
 
-	c100, err := a.socketForEpoch(100)
-	if err != nil {
+	uc.mu.Lock()
+	first := uc.hopper.current
+	uc.mu.Unlock()
+	portFirst := first.LocalAddr().(*net.UDPAddr).Port
+
+	if err := uc.Rotate(); err != nil {
 		t.Fatal(err)
 	}
-	port100 := c100.LocalAddr().(*net.UDPAddr).Port
-	c101, err := a.socketForEpoch(101)
-	if err != nil {
+	uc.mu.Lock()
+	c1 := uc.hopper.current
+	uc.mu.Unlock()
+	port1 := c1.LocalAddr().(*net.UDPAddr).Port
+
+	if err := uc.Rotate(); err != nil {
 		t.Fatal(err)
 	}
-	port101 := c101.LocalAddr().(*net.UDPAddr).Port
-	c102, err := a.socketForEpoch(102)
-	if err != nil {
-		t.Fatal(err)
-	}
-	port102 := c102.LocalAddr().(*net.UDPAddr).Port
+	uc.mu.Lock()
+	c2 := uc.hopper.current
+	_, keptFirst := uc.hopper.sockets[first]
+	_, kept1 := uc.hopper.sockets[c1]
+	uc.mu.Unlock()
+	port2 := c2.LocalAddr().(*net.UDPAddr).Port
 
-	if port100 == port101 || port101 == port102 || port100 == port102 {
-		t.Fatalf("source ports did not rotate: %d %d %d", port100, port101, port102)
+	if portFirst == port1 || port1 == port2 || portFirst == port2 {
+		t.Fatalf("source ports did not rotate: %d %d %d", portFirst, port1, port2)
 	}
-
-	a.mu.Lock()
-	_, kept100 := a.hopper.sockets[c100]
-	_, kept101 := a.hopper.sockets[c101]
-	a.mu.Unlock()
-	if kept100 {
-		t.Fatal("socket from two epochs ago was not retired")
+	if keptFirst {
+		t.Fatal("socket from two rotations ago was not retired")
 	}
-	if !kept101 {
-		t.Fatal("previous epoch socket was retired too early")
+	if !kept1 {
+		t.Fatal("previous socket was retired too early")
 	}
 }
 
@@ -443,9 +462,10 @@ func TestStallRotation(t *testing.T) {
 		t.Fatal("rotated before any authenticated receive")
 	}
 
-	a.mu.Lock()
-	first := a.hopper.current
-	a.mu.Unlock()
+	uc := udpCarrier(t, a)
+	uc.mu.Lock()
+	first := uc.hopper.current
+	uc.mu.Unlock()
 
 	// A silent peer while sending triggers rotation.
 	a.recvMark.Store(time.Now().Add(-2 * time.Second).UnixNano())
@@ -459,9 +479,9 @@ func TestStallRotation(t *testing.T) {
 	if port < 20000 || port >= 20100 {
 		t.Fatalf("override port %d outside the pool", port)
 	}
-	a.mu.Lock()
-	rotated := a.hopper.current
-	a.mu.Unlock()
+	uc.mu.Lock()
+	rotated := uc.hopper.current
+	uc.mu.Unlock()
 	if rotated == first {
 		t.Fatal("source port was not rotated")
 	}

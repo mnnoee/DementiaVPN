@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"math"
 	mrand "math/rand"
-	"net"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -30,7 +29,9 @@ type BindConfig struct {
 	ProtocolPool string
 	// Disguises overrides the protocol pool (tests, custom zoos).
 	Disguises []Disguise
-	Profile   *TrafficProfile
+	// Carrier overrides the transport. Default: UDPCarrier.
+	Carrier Carrier
+	Profile *TrafficProfile
 	// PortHopping replaces the destination port with the epoch port.
 	PortHopping bool
 	// SourcePortHopping rotates the local UDP source port every epoch.
@@ -64,23 +65,21 @@ type BindConfig struct {
 	MaxPacketSize int
 }
 
-// Bind implements conn.Bind: a UDP transport that wraps WireGuard datagrams
-// into DTL packets and unwraps them on receive.
+// Bind implements conn.Bind: it wraps WireGuard datagrams into DTL packets and
+// unwraps them on receive. Socket handling is delegated to a Carrier.
 type Bind struct {
 	engine    *EpochEngine
 	cache     *keyCache
 	cfg       BindConfig
 	disguises []Disguise
+	carrier   Carrier
 
 	activeDisguise   atomic.Uint32
 	lastGoodDisguise atomic.Uint32
 	initPending      atomic.Bool
 
-	mu      sync.Mutex
-	udp     *net.UDPConn
-	hopper  *hopper
-	mark    uint32
-	bufPool sync.Pool
+	lastEpoch atomic.Uint64
+	hasEpoch  atomic.Bool
 
 	seq atomic.Uint64
 
@@ -124,6 +123,10 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 	}
 	if len(disguises) == 0 {
 		disguises = PoolByName("strict")
+	}
+	carrier := cfg.Carrier
+	if carrier == nil {
+		carrier = NewUDPCarrier(cfg.SourcePortHopping)
 	}
 	if cfg.Profile == nil {
 		cfg.Profile = DefaultTrafficProfile()
@@ -174,89 +177,41 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 		cache:     newKeyCache(engine),
 		cfg:       cfg,
 		disguises: disguises,
+		carrier:   carrier,
 		replay:    make(map[replayKey]*replay.Filter),
 	}
 	b.initPending.Store(true)
-	b.bufPool.New = func() any {
-		buf := make([]byte, 2048)
-		return &buf
-	}
 	return b
 }
 
-// Open binds a UDP socket on port (zero picks an ephemeral port).
+// Open binds the carrier on port (zero picks an ephemeral port).
 func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.udp != nil || b.hopper != nil {
-		return nil, 0, conn.ErrBindAlreadyOpen
-	}
-	udp, err := net.ListenUDP("udp", &net.UDPAddr{Port: int(port)})
+	actual, err := b.carrier.Open(port)
 	if err != nil {
 		return nil, 0, err
-	}
-	if b.mark != 0 {
-		if err := applyMark(udp, b.mark); err != nil {
-			udp.Close()
-			return nil, 0, err
-		}
-	}
-	if b.cfg.SourcePortHopping {
-		h := newHopper(udp, b.cache.currentKeys(time.Now()).EpochID)
-		b.hopper = h
-		b.startReader(udp, h)
-	} else {
-		b.udp = udp
 	}
 	if n := uint32(len(b.disguises)); n > 0 {
 		b.activeDisguise.Store(uint32(b.cache.currentKeys(time.Now()).MimicProfileID) % n)
 	}
 	b.initPending.Store(true)
+	b.hasEpoch.Store(false)
 	b.startBackground()
-	actual := udp.LocalAddr().(*net.UDPAddr).Port
-	return []conn.ReceiveFunc{b.receive}, uint16(actual), nil
+	return []conn.ReceiveFunc{b.receive}, actual, nil
 }
 
-// Close closes the UDP socket and stops background goroutines.
+// Close closes the carrier and stops background goroutines.
 func (b *Bind) Close() error {
 	b.stopBackground()
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	var err error
-	if b.hopper != nil {
-		close(b.hopper.done)
-		for c := range b.hopper.sockets {
-			c.Close()
-		}
-		b.hopper = nil
-	}
-	if b.udp != nil {
-		err = b.udp.Close()
-		b.udp = nil
-	}
-	return err
+	return b.carrier.Close()
 }
 
-// SetMark sets SO_MARK on the socket where the platform supports it.
+// SetMark sets SO_MARK on the carrier sockets where supported.
 func (b *Bind) SetMark(mark uint32) error {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	b.mark = mark
-	if b.udp != nil {
-		return applyMark(b.udp, mark)
-	}
-	if b.hopper != nil {
-		for c := range b.hopper.sockets {
-			if err := applyMark(c, mark); err != nil {
-				return err
-			}
-		}
-	}
-	return nil
+	return b.carrier.SetMark(mark)
 }
 
 // BatchSize reports how many datagrams Send may receive at once.
-func (b *Bind) BatchSize() int { return 1 }
+func (b *Bind) BatchSize() int { return b.carrier.BatchSize() }
 
 // ParseEndpoint parses an "ip:port" endpoint.
 func (b *Bind) ParseEndpoint(s string) (conn.Endpoint, error) {
@@ -275,13 +230,16 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	}
 	now := time.Now()
 	keys := b.cache.currentKeys(now)
+
+	if b.noteEpoch(keys.EpochID) {
+		if err := b.carrier.Rotate(); err != nil {
+			return err
+		}
+		b.markPairRotated()
+	}
 	b.maybeRotate(keys)
 	b.maybeBudgetRotate(keys)
 
-	udp, err := b.sendSocket(keys.EpochID)
-	if err != nil {
-		return err
-	}
 	b.lastPeer.Store(e)
 	b.lastSend.Store(now.UnixNano())
 
@@ -302,7 +260,7 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 				if err != nil {
 					return err
 				}
-				if _, err := udp.WriteToUDPAddrPort(decoy, dst); err != nil {
+				if err := b.carrier.SendTo(decoy, dst); err != nil {
 					return err
 				}
 			}
@@ -312,7 +270,7 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 			if err != nil {
 				return err
 			}
-			if _, err := udp.WriteToUDPAddrPort(initPkt, dst); err != nil {
+			if err := b.carrier.SendTo(initPkt, dst); err != nil {
 				return err
 			}
 		}
@@ -321,7 +279,7 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 		if err != nil {
 			return err
 		}
-		if _, err := udp.WriteToUDPAddrPort(pkt, dst); err != nil {
+		if err := b.carrier.SendTo(pkt, dst); err != nil {
 			return err
 		}
 		b.bytesOnPair.Add(uint64(len(buf)))
@@ -329,53 +287,44 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	return nil
 }
 
-// receive reads one datagram, unwraps it and hands the WireGuard payload to
-// the device. Invalid packets are consumed with a zero size instead of
-// surfacing an error, so the receive loop keeps running.
+// receive reads datagrams from the carrier, unwraps them and hands WireGuard
+// payloads to the device. Invalid packets are consumed with a zero size
+// instead of surfacing an error, so the receive loop keeps running.
 func (b *Bind) receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
-	b.mu.Lock()
-	udp := b.udp
-	hopper := b.hopper
-	b.mu.Unlock()
-	if hopper != nil {
-		return b.receiveHopped(hopper, bufs, sizes, eps)
-	}
-	if udp == nil {
-		return 0, net.ErrClosed
-	}
-	if len(bufs) == 0 {
-		return 0, nil
-	}
-	n, addr, err := udp.ReadFromUDPAddrPort(bufs[0])
+	n, err := b.carrier.Receive(bufs, sizes, eps)
 	if err != nil {
-		return 0, err
+		return n, err
 	}
-	sizes[0] = 0
-	eps[0] = &Endpoint{AddrPort: addr}
-
-	inner, _, ok := b.openPacket(bufs[0][:n], addr)
-	if !ok {
-		b.maybeProbeReply(udp, addr, bufs[0][:n])
-		return 1, nil
+	for i := 0; i < n; i++ {
+		if sizes[i] == 0 {
+			continue
+		}
+		ep, ok := eps[i].(*Endpoint)
+		if !ok {
+			sizes[i] = 0
+			continue
+		}
+		inner, _, ok := b.openPacket(bufs[i][:sizes[i]], ep.AddrPort)
+		if !ok {
+			b.maybeProbeReply(ep.AddrPort, bufs[i][:sizes[i]])
+			sizes[i] = 0
+			continue
+		}
+		copy(bufs[i], inner)
+		sizes[i] = len(inner)
+		b.markReceived()
 	}
-	copy(bufs[0], inner)
-	sizes[0] = len(inner)
-	b.markReceived()
-	return 1, nil
+	return n, nil
 }
 
-// sendSocket returns the UDP socket that should carry traffic of the given
-// epoch, honoring source port hopping.
-func (b *Bind) sendSocket(epoch uint64) (*net.UDPConn, error) {
-	if b.cfg.SourcePortHopping {
-		return b.socketForEpoch(epoch)
+// noteEpoch reports whether the epoch changed since the last call.
+func (b *Bind) noteEpoch(id uint64) bool {
+	old := b.lastEpoch.Swap(id)
+	if b.hasEpoch.Load() && old == id {
+		return false
 	}
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	if b.udp == nil {
-		return nil, net.ErrClosed
-	}
-	return b.udp, nil
+	b.hasEpoch.Store(true)
+	return true
 }
 
 // markReceived records an authenticated inbound packet and clears the stall
@@ -449,9 +398,7 @@ func (b *Bind) maybeRotate(keys EpochKeys) {
 	if b.cfg.PortHopping {
 		b.setPortOverride(keys.EpochID, b.randomPort())
 	}
-	if b.cfg.SourcePortHopping {
-		b.rotateSourcePort()
-	}
+	_ = b.carrier.Rotate()
 	b.markPairRotated()
 	b.switchPersonality()
 }
@@ -474,9 +421,7 @@ func (b *Bind) maybeBudgetRotate(keys EpochKeys) {
 	if b.cfg.PortHopping {
 		b.setPortOverride(keys.EpochID, b.randomPort())
 	}
-	if b.cfg.SourcePortHopping {
-		b.rotateSourcePort()
-	}
+	_ = b.carrier.Rotate()
 	b.markPairRotated()
 }
 
@@ -653,7 +598,7 @@ func (b *Bind) claimHandshakeBurst() bool {
 // maybeProbeReply answers an unauthenticated packet with a cover-service
 // reply, as a real QUIC/STUN/DNS server would. Replies are rate limited to
 // avoid becoming a reflector.
-func (b *Bind) maybeProbeReply(udp *net.UDPConn, addr netip.AddrPort, pkt []byte) {
+func (b *Bind) maybeProbeReply(addr netip.AddrPort, pkt []byte) {
 	if !b.cfg.ProbeDefense || len(pkt) < 4 {
 		return
 	}
@@ -665,7 +610,7 @@ func (b *Bind) maybeProbeReply(udp *net.UDPConn, addr netip.AddrPort, pkt []byte
 	for j := 0; j < n; j++ {
 		reply := b.disguises[(start+j)%n].BuildProbeReply(pkt)
 		if len(reply) > 0 {
-			_, _ = udp.WriteToUDPAddrPort(reply, addr)
+			_ = b.carrier.SendTo(reply, addr)
 			return
 		}
 	}

@@ -25,7 +25,7 @@ func (b *Bind) startBackground() {
 }
 
 // stopBackground terminates the background loop and waits for it. It must be
-// called without holding b.mu, because the loop may need it.
+// called before closing the carrier, because the loop may still send.
 func (b *Bind) stopBackground() {
 	b.chaosMu.Lock()
 	done := b.chaosDone
@@ -103,14 +103,9 @@ func (b *Bind) sendDecoy(ep *Endpoint) error {
 	if b.cfg.PortHopping {
 		dst = netip.AddrPortFrom(dst.Addr(), keys.ActivePort)
 	}
-	udp, err := b.sendSocket(keys.EpochID)
-	if err != nil {
-		return err
-	}
 	pkt, err := b.seal(keys, b.seq.Add(1)-1, FlagDecoy, nil, false)
 	if err != nil {
 		return err
 	}
-	_, err = udp.WriteToUDPAddrPort(pkt, dst)
-	return err
+	return b.carrier.SendTo(pkt, dst)
 }
