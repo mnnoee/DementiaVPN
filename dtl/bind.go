@@ -96,6 +96,7 @@ type Bind struct {
 	cfg         BindConfig
 	disguises   []Disguise
 	carrier     Carrier
+	carrierMu   sync.RWMutex
 	ports       *PortSpec
 	planner     *rotationPlanner
 
@@ -286,9 +287,51 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 // now returns the virtual clock time: monotonic, immune to OS clock jumps.
 func (b *Bind) now() time.Time { return b.clock.Now() }
 
+// getCarrier returns the active transport.
+func (b *Bind) getCarrier() Carrier {
+	b.carrierMu.RLock()
+	defer b.carrierMu.RUnlock()
+	return b.carrier
+}
+
+// setCarrier swaps the transport and closes the old one.
+func (b *Bind) setCarrier(c Carrier) {
+	b.carrierMu.Lock()
+	old := b.carrier
+	b.carrier = c
+	b.carrierMu.Unlock()
+	if old != nil {
+		_ = old.Close()
+	}
+}
+
+// maybeSwitchToTCP moves the bind to the TLS carrier when UDP looks
+// blackholed. wg0 keeps running: only the transport under DTL changes.
+func (b *Bind) maybeSwitchToTCP() {
+	if !b.cfg.TCPFallback.Enabled {
+		return
+	}
+	if _, ok := b.getCarrier().(*TCPCarrier); ok {
+		return
+	}
+	role := "client"
+	if b.cfg.TCPFallback.ListenAddr.IsValid() {
+		role = "server"
+	}
+	tcp := NewTCPCarrier(TCPCarrierConfig{
+		Role:          role,
+		SelfSNI:       b.cfg.TCPFallback.SelfSNI,
+		ListenAddr:    b.cfg.TCPFallback.ListenAddr,
+		FallbackAddr:  b.cfg.TCPFallback.FallbackAddr,
+		SendQueueSize: b.cfg.TCPFallback.SendQueueSize,
+		Engine:        b.engine,
+	})
+	b.setCarrier(tcp)
+}
+
 // Open binds the carrier on port (zero picks an ephemeral port).
 func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
-	actual, err := b.carrier.Open(port)
+	actual, err := b.getCarrier().Open(port)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -307,16 +350,16 @@ func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 // Close closes the carrier and stops background goroutines.
 func (b *Bind) Close() error {
 	b.stopBackground()
-	return b.carrier.Close()
+	return b.getCarrier().Close()
 }
 
 // SetMark sets SO_MARK on the carrier sockets where supported.
 func (b *Bind) SetMark(mark uint32) error {
-	return b.carrier.SetMark(mark)
+	return b.getCarrier().SetMark(mark)
 }
 
 // BatchSize reports how many datagrams Send may receive at once.
-func (b *Bind) BatchSize() int { return b.carrier.BatchSize() }
+func (b *Bind) BatchSize() int { return b.getCarrier().BatchSize() }
 
 // ParseEndpoint parses an "ip:port" endpoint.
 func (b *Bind) ParseEndpoint(s string) (conn.Endpoint, error) {
@@ -337,7 +380,7 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	keys := b.cache.currentKeys(now)
 
 	if b.noteEpoch(keys.EpochID) {
-		if err := b.carrier.Activate(); err != nil {
+		if err := b.getCarrier().Activate(); err != nil {
 			return err
 		}
 		b.markPairRotated()
@@ -348,7 +391,7 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	// of the carrier so the switch costs no socket setup on the hot path.
 	if b.cfg.ByteBudget > 0 && b.cfg.PrewarmRatio > 0 &&
 		b.bytesOnPair.Load() >= uint64(float64(b.cfg.ByteBudget)*b.cfg.PrewarmRatio) {
-		_ = b.carrier.Prepare()
+		_ = b.getCarrier().Prepare()
 	}
 	b.maybeBudgetRotate(keys)
 
@@ -368,7 +411,7 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 				if err != nil {
 					return err
 				}
-				if err := b.carrier.SendTo(decoy, dst); err != nil {
+				if err := b.getCarrier().SendTo(decoy, dst); err != nil {
 					return err
 				}
 			}
@@ -378,7 +421,7 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 			if err != nil {
 				return err
 			}
-			if err := b.carrier.SendTo(initPkt, dst); err != nil {
+			if err := b.getCarrier().SendTo(initPkt, dst); err != nil {
 				return err
 			}
 		}
@@ -387,7 +430,7 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 		if err != nil {
 			return err
 		}
-		if err := b.carrier.SendTo(pkt, dst); err != nil {
+		if err := b.getCarrier().SendTo(pkt, dst); err != nil {
 			return err
 		}
 		b.bytesOnPair.Add(uint64(len(pkt)))
@@ -399,7 +442,7 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 // payloads to the device. Invalid packets are consumed with a zero size
 // instead of surfacing an error, so the receive loop keeps running.
 func (b *Bind) receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
-	n, err := b.carrier.Receive(bufs, sizes, eps)
+	n, err := b.getCarrier().Receive(bufs, sizes, eps)
 	if err != nil {
 		return n, err
 	}
@@ -522,6 +565,7 @@ func (b *Bind) maybeRotate(keys EpochKeys) {
 	// blind rotations stop churning sockets until the epoch changes or the
 	// peer speaks again: otherwise every 5-tuple lives for ~2 packets.
 	if b.rotationsWithoutRx.Load() >= 2 {
+		b.maybeSwitchToTCP()
 		return
 	}
 	b.rotateAndSwitch(keys)
@@ -548,7 +592,7 @@ func (b *Bind) rotateAndSwitch(keys EpochKeys) bool {
 	if b.cfg.PortHopping {
 		b.setPortOverride(keys.EpochID, b.randomPort())
 	}
-	_ = b.carrier.Activate()
+	_ = b.getCarrier().Activate()
 	b.markPairRotated()
 	b.switchPersonality()
 	b.beginSlot()
@@ -588,7 +632,7 @@ func (b *Bind) maybeBudgetRotate(keys EpochKeys) {
 	if b.cfg.PortHopping {
 		b.setPortOverride(keys.EpochID, b.randomPort())
 	}
-	_ = b.carrier.Activate()
+	_ = b.getCarrier().Activate()
 	b.markPairRotated()
 	b.beginSlot()
 	b.planner.reset(now, 0)
@@ -804,7 +848,7 @@ func (b *Bind) maybeProbeReply(addr netip.AddrPort, pkt []byte) {
 	for j := 0; j < n; j++ {
 		reply := b.disguises[(start+j)%n].BuildProbeReply(pkt)
 		if len(reply) > 0 {
-			_ = b.carrier.SendTo(reply, addr)
+			_ = b.getCarrier().SendTo(reply, addr)
 			return
 		}
 	}

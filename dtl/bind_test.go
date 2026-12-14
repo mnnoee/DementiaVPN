@@ -583,6 +583,41 @@ func TestDisguiseFixedPerSlot(t *testing.T) {
 	}
 }
 
+func TestAutoSwitchToTCP(t *testing.T) {
+	engine := NewEpochEngine(testSecret(), testEpochConfig())
+	tcpServer := NewTCPCarrier(TCPCarrierConfig{
+		Role: "server", SelfSNI: "vpn.test.lab", SendQueueSize: 8, Engine: engine,
+	})
+	port, err := tcpServer.Open(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tcpServer.Close()
+
+	cfg := testBindConfig()
+	cfg.TCPFallback = TCPFallbackConfig{Enabled: true, SelfSNI: "vpn.test.lab"}
+	cli := NewBind(testSecret(), cfg)
+	openTestBind(t, cli)
+
+	// Simulate a UDP path that stopped answering.
+	cli.rotationsWithoutRx.Store(2)
+	cli.recvMark.Store(time.Now().Add(-time.Minute).UnixNano())
+	cli.sentSinceMark.Store(20000)
+	cli.lastRotate.Store(0)
+	cli.maybeRotate(cli.cache.currentKeys(cli.now()))
+
+	if _, ok := cli.getCarrier().(*TCPCarrier); !ok {
+		t.Fatal("bind did not switch to the TCP carrier")
+	}
+
+	// The carrier switched; the packet is accepted by it. Actual delivery
+	// over TCP is covered by TestTCPCarrierExchange.
+	ep := &Endpoint{AddrPort: netip.MustParseAddrPort(fmt.Sprintf("127.0.0.1:%d", port))}
+	if err := cli.Send([][]byte{[]byte("over tcp")}, ep); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestStallRotationCap(t *testing.T) {
 	cfg := testBindConfig()
 	cfg.PortHopping = true
