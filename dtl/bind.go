@@ -54,6 +54,9 @@ type BindConfig struct {
 	// peer has gone silent while we keep sending. Defaults: 3000 ms, 8192 B.
 	StallTimeoutMS int
 	StallBytes     int
+	// MaxRotationsPerEpoch bounds emergency rotations per epoch so one-way
+	// flows do not degenerate into 2-packet flows. Default 8.
+	MaxRotationsPerEpoch int
 	// Ports is the destination port set used by hopping. When nil it is
 	// derived from Epoch.BasePort/PortSpan.
 	Ports *PortSpec
@@ -111,6 +114,8 @@ type Bind struct {
 	bytesOnPair        atomic.Uint64
 	lastBudgetRotate   atomic.Int64
 	rotating           atomic.Bool
+	epochRotations     atomic.Int32
+	rotationEpoch      atomic.Uint64
 	metrics            linkMetrics
 
 	chaosMu   sync.Mutex
@@ -176,6 +181,9 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 	}
 	if cfg.StallBytes <= 0 {
 		cfg.StallBytes = 8192
+	}
+	if cfg.MaxRotationsPerEpoch <= 0 {
+		cfg.MaxRotationsPerEpoch = 8
 	}
 	if cfg.ByteBudgetMinIntervalMS <= 0 {
 		cfg.ByteBudgetMinIntervalMS = 50
@@ -456,6 +464,10 @@ func (b *Bind) maybeRotate(keys EpochKeys) {
 	if b.rotationsWithoutRx.Load() >= 2 {
 		return
 	}
+	// Hard cap per epoch: bounds the number of short-lived 5-tuples.
+	if b.rotationEpoch.Load() == keys.EpochID && int(b.epochRotations.Load()) >= b.cfg.MaxRotationsPerEpoch {
+		return
+	}
 	b.rotateAndSwitch(keys)
 }
 
@@ -467,6 +479,11 @@ func (b *Bind) rotateAndSwitch(keys EpochKeys) bool {
 	}
 	defer b.rotating.Store(false)
 	b.lastRotate.Store(time.Now().UnixNano())
+	if b.rotationEpoch.Load() != keys.EpochID {
+		b.rotationEpoch.Store(keys.EpochID)
+		b.epochRotations.Store(0)
+	}
+	b.epochRotations.Add(1)
 	if b.cfg.PortHopping {
 		b.setPortOverride(keys.EpochID, b.randomPort())
 	}

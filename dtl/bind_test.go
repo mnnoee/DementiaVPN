@@ -56,21 +56,39 @@ func receivePayload(t *testing.T, fn conn.ReceiveFunc) []byte {
 // receivePayloadFrom also returns the endpoint of the sender.
 func receivePayloadFrom(t *testing.T, fn conn.ReceiveFunc) ([]byte, conn.Endpoint) {
 	t.Helper()
-	for i := 0; i < 16; i++ {
-		buf := make([]byte, 2048)
-		sizes := []int{0}
-		eps := []conn.Endpoint{nil}
-		n, err := fn([][]byte{buf}, sizes, eps)
-		if err != nil {
-			t.Fatalf("receive: %v", err)
-		}
-		if n != 1 || sizes[0] == 0 {
-			continue
-		}
-		return append([]byte(nil), buf[:sizes[0]]...), eps[0]
+	type result struct {
+		payload []byte
+		ep      conn.Endpoint
 	}
-	t.Fatal("no payload packet received")
-	return nil, nil
+	ch := make(chan result, 1)
+	go func() {
+		for i := 0; i < 16; i++ {
+			buf := make([]byte, 2048)
+			sizes := []int{0}
+			eps := []conn.Endpoint{nil}
+			n, err := fn([][]byte{buf}, sizes, eps)
+			if err != nil {
+				ch <- result{}
+				return
+			}
+			if n != 1 || sizes[0] == 0 {
+				continue
+			}
+			ch <- result{payload: append([]byte(nil), buf[:sizes[0]]...), ep: eps[0]}
+			return
+		}
+		ch <- result{}
+	}()
+	select {
+	case r := <-ch:
+		if r.payload == nil {
+			t.Fatal("no payload packet received")
+		}
+		return r.payload, r.ep
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for a payload packet")
+		return nil, nil
+	}
 }
 
 func endpointFor(t *testing.T, b *Bind, port uint16) conn.Endpoint {
