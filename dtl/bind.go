@@ -99,6 +99,7 @@ type Bind struct {
 	bytesOnPair      atomic.Uint64
 	lastBudgetRotate atomic.Int64
 	rotating         atomic.Bool
+	metrics          linkMetrics
 
 	chaosMu   sync.Mutex
 	chaosDone chan struct{}
@@ -282,7 +283,7 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 		if err := b.carrier.SendTo(pkt, dst); err != nil {
 			return err
 		}
-		b.bytesOnPair.Add(uint64(len(buf)))
+		b.bytesOnPair.Add(uint64(len(pkt)))
 	}
 	return nil
 }
@@ -299,6 +300,9 @@ func (b *Bind) receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, er
 		if sizes[i] == 0 {
 			continue
 		}
+		// Count the raw datagram in both directions: DPI and conntrack see
+		// the outer packet, not just our payload.
+		b.bytesOnPair.Add(uint64(sizes[i]))
 		ep, ok := eps[i].(*Endpoint)
 		if !ok {
 			sizes[i] = 0
@@ -313,6 +317,9 @@ func (b *Bind) receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, er
 		copy(bufs[i], inner)
 		sizes[i] = len(inner)
 		b.markReceived()
+		if b.metrics.degraded() {
+			b.degradeNow()
+		}
 	}
 	return n, nil
 }
@@ -389,18 +396,35 @@ func (b *Bind) maybeRotate(keys EpochKeys) {
 	if now-b.lastRotate.Load() < int64(timeout) {
 		return
 	}
+	b.rotateAndSwitch(keys)
+}
+
+// rotateAndSwitch performs one emergency rotation and moves to the next
+// mimic personality. It returns false if another rotation is in flight.
+func (b *Bind) rotateAndSwitch(keys EpochKeys) bool {
 	if !b.rotating.CompareAndSwap(false, true) {
-		return
+		return false
 	}
 	defer b.rotating.Store(false)
-	b.lastRotate.Store(now)
-
+	b.lastRotate.Store(time.Now().UnixNano())
 	if b.cfg.PortHopping {
 		b.setPortOverride(keys.EpochID, b.randomPort())
 	}
 	_ = b.carrier.Rotate()
 	b.markPairRotated()
 	b.switchPersonality()
+	b.metrics.reset()
+	return true
+}
+
+// degradeNow is the FSM entry point for measured degradation (loss or RTT
+// spike) rather than a full stall.
+func (b *Bind) degradeNow() {
+	now := time.Now().UnixNano()
+	if now-b.lastRotate.Load() < int64(time.Duration(b.cfg.StallTimeoutMS)*time.Millisecond) {
+		return
+	}
+	b.rotateAndSwitch(b.cache.currentKeys(time.Now()))
 }
 
 // maybeBudgetRotate rotates the port pair before a per-flow quota is hit.
@@ -524,6 +548,7 @@ func (b *Bind) openPacket(pkt []byte, addr netip.AddrPort) (inner []byte, epochI
 		if !b.acceptReplay(addr, id, fields.NonceSeq) {
 			return nil, 0, false
 		}
+		b.metrics.noteRecv(fields.NonceSeq, time.Now())
 		return pkt[start:end], id, true
 	}
 	return nil, 0, false

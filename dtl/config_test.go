@@ -24,7 +24,16 @@ func TestBindConfigFromFile(t *testing.T) {
 		"port_hopping": {"enabled": true, "base_port": 20000, "port_span": 2000},
 		"probe_defense": true,
 		"decoy_burst": 2,
-		"source_port_hopping": true
+		"source_port_hopping": true,
+		"chaos_traffic": true,
+		"active_profile": "quic",
+		"profiles": {
+			"quic": {
+				"size_quantiles": {"p10": 64, "p50": 540, "p90": 1320},
+				"iat_ms_quantiles": {"p10": 2.5, "p90": 80.0},
+				"confabulation_prefixes_hex": ["c30000000108", "000100002112a442"]
+			}
+		}
 	}`)
 	secret, cfg, err := BindConfigFromFile(path)
 	if err != nil {
@@ -41,6 +50,18 @@ func TestBindConfigFromFile(t *testing.T) {
 	}
 	if !cfg.PortHopping || !cfg.SourcePortHopping || !cfg.ProbeDefense || cfg.DecoyBurst != 2 {
 		t.Fatalf("unexpected flags: %+v", cfg)
+	}
+	if cfg.Profile == nil || cfg.Profile.Name != "quic" {
+		t.Fatalf("profile database not loaded: %+v", cfg.Profile)
+	}
+	if len(cfg.Profile.SizeQuantiles) != 3 || cfg.Profile.SizeQuantiles[0] != 64 || cfg.Profile.SizeQuantiles[2] != 1320 {
+		t.Fatalf("unexpected quantiles: %v", cfg.Profile.SizeQuantiles)
+	}
+	if len(cfg.PaddingFragments) != 2 {
+		t.Fatalf("unexpected padding fragments: %d", len(cfg.PaddingFragments))
+	}
+	if !cfg.ChaosTraffic || cfg.ChaosMinMS != 2 || cfg.ChaosMaxMS != 80 {
+		t.Fatalf("chaos timing not derived from IAT quantiles: %+v", cfg)
 	}
 	if _, err := NewBindFromFile(path); err != nil {
 		t.Fatalf("NewBindFromFile: %v", err)

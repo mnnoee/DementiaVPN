@@ -5,12 +5,21 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"sort"
 	"time"
 )
 
+// FileProfile is one entry of the generated profile database.
+type FileProfile struct {
+	SampleCount           int                `json:"sample_count"`
+	SizeQuantiles         map[string]float64 `json:"size_quantiles"`
+	IATQuantiles          map[string]float64 `json:"iat_ms_quantiles"`
+	RecommendedWGMTU      int                `json:"recommended_wg_mtu"`
+	ConfabulationPrefixes []string           `json:"confabulation_prefixes_hex"`
+}
+
 // FileConfig mirrors the JSON configuration produced by the profile
-// generator. Unknown fields (mimic databases, statistical profiles) are
-// ignored by the bind for now.
+// generator. Unknown fields are ignored.
 type FileConfig struct {
 	ProtocolVersion string `json:"protocol_version"`
 	MasterSecretHex string `json:"master_secret_hex"`
@@ -24,14 +33,17 @@ type FileConfig struct {
 		BasePort uint16 `json:"base_port"`
 		PortSpan uint16 `json:"port_span"`
 	} `json:"port_hopping"`
-	ProbeDefense            bool   `json:"probe_defense"`
-	DecoyBurst              int    `json:"decoy_burst"`
-	SourcePortHopping       bool   `json:"source_port_hopping"`
-	ProtocolPool            string `json:"protocol_pool"`
-	ByteBudget              int    `json:"byte_budget"`
-	ByteBudgetMinIntervalMS int    `json:"byte_budget_min_interval_ms"`
-	StallTimeoutMS          int    `json:"stall_timeout_ms"`
-	StallBytes              int    `json:"stall_bytes"`
+	ProbeDefense            bool                   `json:"probe_defense"`
+	DecoyBurst              int                    `json:"decoy_burst"`
+	SourcePortHopping       bool                   `json:"source_port_hopping"`
+	ProtocolPool            string                 `json:"protocol_pool"`
+	ByteBudget              int                    `json:"byte_budget"`
+	ByteBudgetMinIntervalMS int                    `json:"byte_budget_min_interval_ms"`
+	StallTimeoutMS          int                    `json:"stall_timeout_ms"`
+	StallBytes              int                    `json:"stall_bytes"`
+	ChaosTraffic            bool                   `json:"chaos_traffic"`
+	ActiveProfile           string                 `json:"active_profile"`
+	Profiles                map[string]FileProfile `json:"profiles"`
 }
 
 // BindConfigFromFile parses a Dementia JSON config file and returns the
@@ -68,8 +80,64 @@ func BindConfigFromFile(path string) ([]byte, BindConfig, error) {
 		ByteBudgetMinIntervalMS: fc.ByteBudgetMinIntervalMS,
 		StallTimeoutMS:          fc.StallTimeoutMS,
 		StallBytes:              fc.StallBytes,
+		ChaosTraffic:            fc.ChaosTraffic,
+	}
+	if len(fc.Profiles) > 0 {
+		names := make([]string, 0, len(fc.Profiles))
+		for name := range fc.Profiles {
+			names = append(names, name)
+		}
+		sort.Strings(names)
+		name := fc.ActiveProfile
+		entry, ok := fc.Profiles[name]
+		if !ok {
+			name = names[0]
+			entry = fc.Profiles[name]
+		}
+		cfg.Profile = trafficProfileFrom(name, entry.SizeQuantiles)
+		for _, hx := range entry.ConfabulationPrefixes {
+			raw, err := hex.DecodeString(hx)
+			if err == nil && len(raw) > 0 {
+				cfg.PaddingFragments = append(cfg.PaddingFragments, raw)
+			}
+		}
+		if fc.ChaosTraffic {
+			if v := entry.IATQuantiles["p10"]; v > 0 {
+				cfg.ChaosMinMS = int(v)
+			}
+			if v := entry.IATQuantiles["p90"]; v > 0 {
+				cfg.ChaosMaxMS = int(v)
+			}
+		}
 	}
 	return secret, cfg, nil
+}
+
+// trafficProfileFrom converts a quantile map from the profile database into
+// the padding profile used by the bind.
+func trafficProfileFrom(name string, quantiles map[string]float64) *TrafficProfile {
+	values := make([]int, 0, len(quantiles))
+	for _, v := range quantiles {
+		if v <= 0 {
+			continue
+		}
+		if v > MaxUDPPayload {
+			v = MaxUDPPayload
+		}
+		values = append(values, int(v))
+	}
+	sort.Ints(values)
+	uniq := values[:0]
+	for i, v := range values {
+		if i == 0 || v != values[i-1] {
+			uniq = append(uniq, v)
+		}
+	}
+	return &TrafficProfile{
+		Name:          name,
+		SizeQuantiles: uniq,
+		MaxPacketSize: MaxUDPPayload,
+	}
 }
 
 // NewBindFromFile builds a Bind from a Dementia JSON config file.

@@ -408,6 +408,7 @@ func TestSocketRotationRetiresOldSockets(t *testing.T) {
 	uc := udpCarrier(t, a)
 
 	uc.mu.Lock()
+	uc.hopper.grace = 0
 	first := uc.hopper.current
 	uc.mu.Unlock()
 	portFirst := first.LocalAddr().(*net.UDPAddr).Port
@@ -433,11 +434,29 @@ func TestSocketRotationRetiresOldSockets(t *testing.T) {
 	if portFirst == port1 || port1 == port2 || portFirst == port2 {
 		t.Fatalf("source ports did not rotate: %d %d %d", portFirst, port1, port2)
 	}
-	if keptFirst {
-		t.Fatal("socket from two rotations ago was not retired")
+	if keptFirst || kept1 {
+		t.Fatal("sockets were not retired with a zero grace period")
 	}
-	if !kept1 {
-		t.Fatal("previous socket was retired too early")
+}
+
+func TestSocketGraceKeepsOldSocket(t *testing.T) {
+	cfg := testBindConfig()
+	cfg.SourcePortHopping = true
+	a := NewBind(testSecret(), cfg)
+	openTestBind(t, a)
+	uc := udpCarrier(t, a)
+
+	uc.mu.Lock()
+	first := uc.hopper.current
+	uc.mu.Unlock()
+	if err := uc.Rotate(); err != nil {
+		t.Fatal(err)
+	}
+	uc.mu.Lock()
+	_, kept := uc.hopper.sockets[first]
+	uc.mu.Unlock()
+	if !kept {
+		t.Fatal("previous socket was closed before the grace period")
 	}
 }
 

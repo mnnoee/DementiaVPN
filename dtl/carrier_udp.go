@@ -4,8 +4,17 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"time"
 
 	"dementia/conn"
+)
+
+const (
+	// defaultSocketGrace is how long a rotated-out socket stays open so that
+	// late replies still reach the receive path (make-before-break).
+	defaultSocketGrace = 2 * time.Second
+	// maxHopperSockets bounds the number of readers during a rotation storm.
+	maxHopperSockets = 32
 )
 
 // inboundPacket is one datagram delivered by a socket reader.
@@ -16,23 +25,31 @@ type inboundPacket struct {
 	sock *net.UDPConn
 }
 
+// socketState tracks a socket of the rotation set.
+type socketState struct {
+	generation uint64
+	created    time.Time
+}
+
 // hopper owns the socket set used for source port rotation. All fields except
 // the channels are guarded by UDPCarrier.mu.
 type hopper struct {
 	incoming   chan inboundPacket
 	done       chan struct{}
-	sockets    map[*net.UDPConn]uint64 // socket -> rotation generation
+	sockets    map[*net.UDPConn]socketState
 	current    *net.UDPConn
 	generation uint64
+	grace      time.Duration
 }
 
 func newHopper(first *net.UDPConn) *hopper {
 	return &hopper{
 		incoming:   make(chan inboundPacket, 128),
 		done:       make(chan struct{}),
-		sockets:    map[*net.UDPConn]uint64{first: 1},
+		sockets:    map[*net.UDPConn]socketState{first: {generation: 1, created: time.Now()}},
 		current:    first,
 		generation: 1,
+		grace:      defaultSocketGrace,
 	}
 }
 
@@ -151,6 +168,9 @@ func (c *UDPCarrier) Rotate() error {
 	return err
 }
 
+// rotateLocked opens a new socket and retires sockets after a grace period.
+// b/c.mu must be held. The old sockets stay open for h.grace so late replies
+// are not lost (make-before-break).
 func (c *UDPCarrier) rotateLocked(h *hopper) (*net.UDPConn, error) {
 	sock, err := net.ListenUDP("udp", &net.UDPAddr{Port: 0})
 	if err != nil {
@@ -162,16 +182,36 @@ func (c *UDPCarrier) rotateLocked(h *hopper) (*net.UDPConn, error) {
 			return nil, err
 		}
 	}
-	gen := h.generation + 1
-	h.generation = gen
-	h.sockets[sock] = gen
+	h.generation++
+	h.sockets[sock] = socketState{generation: h.generation, created: time.Now()}
 	h.current = sock
 	c.startReader(sock, h)
-	for old, oldGen := range h.sockets {
-		if old != sock && oldGen+1 < gen {
+
+	for old, st := range h.sockets {
+		if old == sock {
+			continue
+		}
+		if time.Since(st.created) > h.grace {
 			old.Close()
 			delete(h.sockets, old)
 		}
+	}
+	for len(h.sockets) > maxHopperSockets {
+		var oldest *net.UDPConn
+		var oldestAt time.Time
+		for s, st := range h.sockets {
+			if s == sock {
+				continue
+			}
+			if oldest == nil || st.created.Before(oldestAt) {
+				oldest, oldestAt = s, st.created
+			}
+		}
+		if oldest == nil {
+			break
+		}
+		oldest.Close()
+		delete(h.sockets, oldest)
 	}
 	return sock, nil
 }
