@@ -3,3 +3,7 @@ temp/
 
 # Собранный бинарник wireguard-go
 wireguard-go
+
+# Python bytecode
+__pycache__/
+*.pyc
