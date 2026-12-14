@@ -81,7 +81,7 @@ type Bind struct {
 
 	recvMark      atomic.Int64
 	sentSinceMark atomic.Uint64
-	portOverride  atomic.Uint32
+	portOverride  atomic.Uint64
 	rotating      atomic.Bool
 
 	chaosMu   sync.Mutex
@@ -245,8 +245,8 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	dst := e.AddrPort
 	if b.cfg.PortHopping {
 		port := keys.ActivePort
-		if ov := b.portOverride.Load(); ov != 0 {
-			port = uint16(ov - 1)
+		if ov, ok := b.currentPortOverride(keys.EpochID); ok {
+			port = ov
 		}
 		dst = netip.AddrPortFrom(dst.Addr(), port)
 	}
@@ -332,11 +332,25 @@ func (b *Bind) sendSocket(epoch uint64) (*net.UDPConn, error) {
 }
 
 // markReceived records an authenticated inbound packet and clears the stall
-// state.
+// counters. The port override stays in place until the epoch changes so that
+// the flow that just recovered is not abandoned immediately.
 func (b *Bind) markReceived() {
 	b.recvMark.Store(time.Now().UnixNano())
 	b.sentSinceMark.Store(0)
-	b.portOverride.Store(0)
+}
+
+// setPortOverride remembers an emergency destination port for one epoch.
+func (b *Bind) setPortOverride(epoch uint64, port uint16) {
+	b.portOverride.Store(epoch<<32 | uint64(port) + 1)
+}
+
+// currentPortOverride returns the emergency port if it belongs to epoch.
+func (b *Bind) currentPortOverride(epoch uint64) (uint16, bool) {
+	v := b.portOverride.Load()
+	if v>>32 != epoch || v&0xffffffff == 0 {
+		return 0, false
+	}
+	return uint16(v&0xffffffff - 1), true
 }
 
 // maybeRotate detects a silent peer while we keep sending and forces a fresh
@@ -365,7 +379,7 @@ func (b *Bind) maybeRotate(keys EpochKeys) {
 		if b.cfg.Epoch.PortSpan > 0 {
 			port += binary.BigEndian.Uint16(rnd[:]) % b.cfg.Epoch.PortSpan
 		}
-		b.portOverride.Store(uint32(port) + 1)
+		b.setPortOverride(keys.EpochID, port)
 	}
 	if b.cfg.SourcePortHopping {
 		b.rotateSourcePort()

@@ -420,7 +420,7 @@ func TestStallRotation(t *testing.T) {
 	a.recvMark.Store(0)
 	a.sentSinceMark.Store(4096)
 	a.maybeRotate(keys)
-	if a.portOverride.Load() != 0 {
+	if _, ok := a.currentPortOverride(keys.EpochID); ok {
 		t.Fatal("rotated before any authenticated receive")
 	}
 
@@ -433,11 +433,11 @@ func TestStallRotation(t *testing.T) {
 	a.sentSinceMark.Store(4096)
 	a.maybeRotate(keys)
 
-	ov := a.portOverride.Load()
-	if ov == 0 {
+	port, ok := a.currentPortOverride(keys.EpochID)
+	if !ok {
 		t.Fatal("destination port was not overridden")
 	}
-	if port := uint16(ov - 1); port < 20000 || port >= 20100 {
+	if port < 20000 || port >= 20100 {
 		t.Fatalf("override port %d outside the pool", port)
 	}
 	a.mu.Lock()
@@ -447,9 +447,13 @@ func TestStallRotation(t *testing.T) {
 		t.Fatal("source port was not rotated")
 	}
 
-	// Receiving again clears the override.
+	// Receiving again keeps the recovered port for this epoch...
 	a.markReceived()
-	if a.portOverride.Load() != 0 {
-		t.Fatal("override not cleared after a successful receive")
+	if _, ok := a.currentPortOverride(keys.EpochID); !ok {
+		t.Fatal("override dropped after a successful receive within the epoch")
+	}
+	// ...but it must not leak into the next epoch.
+	if _, ok := a.currentPortOverride(keys.EpochID + 1); ok {
+		t.Fatal("override leaked into the next epoch")
 	}
 }
