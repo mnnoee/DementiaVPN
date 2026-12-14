@@ -19,7 +19,7 @@ func Zoo() []Disguise {
 		tftpDisguise(),
 		vxlanDisguise(),
 		geneveDisguise(),
-		snmpDisguise(),
+		snmpDisguise{},
 		syslogDisguise(),
 		utpDisguise(),
 		raknetDisguise(),
@@ -48,6 +48,8 @@ func DefaultPools() map[string][]Disguise {
 		"strict": pick("quic", "stun", "dns", "ntp"),
 		// Media, VoIP and gaming traffic.
 		"gaming_media": pick("stun", "rtp", "discord-voice", "raknet", "srt", "sip", "quic"),
+		// Infrastructure and IoT (often forgotten by filters).
+		"infra_iot": pick("snmp", "coap", "dns", "ntp", "syslog", "tftp", "radius", "vxlan", "geneve"),
 		// Everything, including infrastructure protocols.
 		"full_chaos": all,
 	}
@@ -65,16 +67,22 @@ func PoolByName(name string) []Disguise {
 // --- template disguises -----------------------------------------------------
 
 func ntpDisguise() *templateDisguise {
-	h := make([]byte, 24)
+	// Full 48-byte NTPv4 client packet (mode 3).
+	h := make([]byte, 48)
 	h[0] = 0x23 // LI 0, version 4, mode 3 (client)
 	h[2] = 0x06
 	h[3] = 0xec
-	reply := append([]byte(nil), h...)
-	reply[0] = 0x24 // mode 4 (server)
+	copy(h[12:16], "LOCL")
+	reply := make([]byte, 48)
+	reply[0] = 0x24 // version 4, mode 4 (server)
+	reply[1] = 2    // stratum 2
+	reply[2] = 0x06
+	reply[3] = 0xec
+	copy(reply[12:16], "GPS")
 	return &templateDisguise{
 		name:       "ntp",
 		header:     h,
-		mutable:    []Region{{Offset: 16, Length: 8}},
+		mutable:    []Region{{Offset: 16, Length: 32}},
 		probeReply: reply,
 		portLo:     123,
 		portHi:     123,
@@ -100,10 +108,7 @@ func rtpDisguise(name string, payloadType byte) *templateDisguise {
 func sipDisguise() *templateDisguise {
 	h := make([]byte, 40)
 	copy(h, "OPTIONS sip:")
-	copy(h[28:], " SIP/2.0\r\n")
-	for i := 38; i < 40; i++ {
-		h[i] = ' '
-	}
+	copy(h[28:], " SIP/2.0\r\n\r\n")
 	reply := []byte("SIP/2.0 400 Bad Request\r\n\r\n")
 	return &templateDisguise{
 		name:       "sip",
@@ -116,12 +121,16 @@ func sipDisguise() *templateDisguise {
 }
 
 func coapDisguise() *templateDisguise {
-	h := make([]byte, 12)
-	h[0] = 0x48 // version 1, CON, token length 8
-	h[1] = 0x01 // GET
-	reply := make([]byte, 12)
+	h := make([]byte, 15)
+	h[0] = 0x48  // version 1, CON, token length 8
+	h[1] = 0x01  // GET
+	h[12] = 0xb1 // Uri-Path option, length 1
+	h[13] = 'x'
+	h[14] = 0xff // payload marker; the DTL payload follows
+	reply := make([]byte, 20)
 	reply[0] = 0x68 // version 1, ACK, token length 8
 	reply[1] = 0x45 // 2.05 Content
+	reply[12] = 0xff
 	return &templateDisguise{
 		name:       "coap",
 		header:     h,
@@ -165,11 +174,13 @@ func tftpDisguise() *templateDisguise {
 
 func vxlanDisguise() *templateDisguise {
 	h := make([]byte, 22)
-	h[0] = 0x08 // VXLAN flag: I
+	h[0] = 0x08               // VXLAN flag: I
+	h[8] = 0x02               // inner dst MAC: locally administered, unicast
+	h[20], h[21] = 0x08, 0x00 // inner EtherType: IPv4
 	return &templateDisguise{
 		name:       "vxlan",
 		header:     h,
-		mutable:    []Region{{Offset: 4, Length: 3}, {Offset: 8, Length: 12}},
+		mutable:    []Region{{Offset: 4, Length: 3}, {Offset: 9, Length: 9}},
 		probeReply: append([]byte(nil), h...),
 		portLo:     4789,
 		portHi:     4789,
@@ -179,32 +190,15 @@ func vxlanDisguise() *templateDisguise {
 func geneveDisguise() *templateDisguise {
 	h := make([]byte, 22)
 	binary.BigEndian.PutUint16(h[2:4], 0x6558) // transparent Ethernet bridging
+	h[8] = 0x02                                // inner dst MAC: locally administered, unicast
+	h[20], h[21] = 0x08, 0x00                  // inner EtherType: IPv4
 	return &templateDisguise{
 		name:       "geneve",
 		header:     h,
-		mutable:    []Region{{Offset: 4, Length: 3}, {Offset: 8, Length: 12}},
+		mutable:    []Region{{Offset: 4, Length: 3}, {Offset: 9, Length: 9}},
 		probeReply: append([]byte(nil), h...),
 		portLo:     6081,
 		portHi:     6081,
-	}
-}
-
-func snmpDisguise() *templateDisguise {
-	h := make([]byte, 24)
-	h[0], h[1] = 0x30, 0x16 // SEQUENCE
-	h[2], h[3], h[4] = 0x02, 0x01, 0x01
-	h[5], h[6] = 0x04, 0x08 // community
-	h[15] = 0xa0
-	h[16] = 0x0b
-	h[17] = 0x02
-	h[18] = 0x01
-	return &templateDisguise{
-		name:       "snmp",
-		header:     h,
-		mutable:    []Region{{Offset: 7, Length: 8}, {Offset: 19, Length: 5}},
-		probeReply: append([]byte(nil), h...),
-		portLo:     161,
-		portHi:     161,
 	}
 }
 

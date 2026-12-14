@@ -486,6 +486,18 @@ func (b *Bind) seal(keys EpochKeys, seq uint64, flags uint8, payload []byte, ini
 	if target > b.cfg.MaxPacketSize {
 		target = b.cfg.MaxPacketSize
 	}
+	if al, ok := d.(sizeAligner); ok {
+		if aligned := al.AlignSize(target); aligned <= b.cfg.MaxPacketSize {
+			target = aligned
+		}
+	}
+	if init {
+		if capper, ok := d.(sessionInitCapper); ok {
+			if max := capper.MaxSessionInitSize(); max > 0 && target > max {
+				target = max
+			}
+		}
+	}
 
 	var outer []byte
 	var err error
@@ -497,8 +509,8 @@ func (b *Bind) seal(keys EpochKeys, seq uint64, flags uint8, payload []byte, ini
 	if err != nil {
 		return nil, err
 	}
-	if len(outer) != headerLen {
-		return nil, fmt.Errorf("dtl: disguise %s returned header %d, want %d", d.Name(), len(outer), headerLen)
+	if len(outer) > headerLen {
+		return nil, fmt.Errorf("dtl: disguise %s returned header %d, longer than %d", d.Name(), len(outer), headerLen)
 	}
 	hdr := SealHeader(&keys.HeaderKey, outer, HeaderFields{
 		EpochOffset:    0,

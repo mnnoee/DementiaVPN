@@ -24,12 +24,16 @@ func TestZooDisguises(t *testing.T) {
 				if err != nil {
 					t.Fatalf("init=%v: %v", init, err)
 				}
-				if len(h) != d.HeaderLen(init) {
+				if len(h) > d.HeaderLen(init) {
 					t.Fatalf("init=%v: header %d bytes, HeaderLen says %d", init, len(h), d.HeaderLen(init))
 				}
-				outer, ok := d.UnwrapData(append(append([]byte{}, h...), make([]byte, total-len(h)+64)...))
+				extra := total - len(h)
+				if extra < 0 {
+					extra = 0
+				}
+				outer, ok := d.UnwrapData(append(append([]byte{}, h...), make([]byte, extra)...))
 				if !ok || outer != len(h) {
-					t.Fatalf("init=%v: unwrap = %d, %v; want %d, true", init, outer, ok, len(h))
+					t.Fatalf("init=%v: unwrap = %d, %v; want %d, true (hdr %x)", init, outer, ok, len(h), h)
 				}
 				if lo, hi := d.DefaultPortRange(); lo > hi {
 					t.Fatalf("invalid port range %d-%d", lo, hi)

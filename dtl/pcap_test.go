@@ -31,7 +31,12 @@ func TestGenerateDisguisePcap(t *testing.T) {
 		return b
 	}
 	for i, d := range Zoo() {
-		flow(&pcap, d, uint16(40000+i), uint16(5000+i*10), randBytes)
+		sport := uint16(40000 + i)
+		dport, _ := d.DefaultPortRange()
+		if dport == 0 {
+			dport = uint16(5000 + i*10)
+		}
+		flow(&pcap, d, sport, dport, randBytes)
 	}
 	if err := os.WriteFile(out, pcap, 0o644); err != nil {
 		t.Fatal(err)
@@ -75,9 +80,6 @@ func flow(pcap *[]byte, d Disguise, sport, dport uint16, randBytes func(int) []b
 	}
 
 	total := d.MinSessionInitSize()
-	if min := d.HeaderLen(true) + HeaderSize + 64; total < min {
-		total = min
-	}
 	initH, err := d.BuildSessionInit(bytes.NewReader(randBytes(1024)), total)
 	if err != nil {
 		return
