@@ -54,12 +54,15 @@ type FileConfig struct {
 		MaxTTLSec      int    `json:"max_ttl_sec"`
 	} `json:"ephemeral"`
 	TCPFallback struct {
-		Enabled       bool   `json:"enabled"`
-		Force         bool   `json:"force"`
-		SelfSNI       string `json:"self_sni"`
-		ListenAddr    string `json:"listen_addr"`
-		FallbackAddr  string `json:"fallback_addr"`
-		SendQueueSize int    `json:"send_queue_size"`
+		Enabled            bool   `json:"enabled"`
+		Force              bool   `json:"force"`
+		SelfSNI            string `json:"self_sni"`
+		ListenAddr         string `json:"listen_addr"`
+		FallbackAddr       string `json:"fallback_addr"`
+		SendQueueSize      int    `json:"send_queue_size"`
+		FailbackIntervalMS int    `json:"failback_interval_ms"`
+		FailbackTimeoutMS  int    `json:"failback_timeout_ms"`
+		IdleTimeoutMS      int    `json:"idle_timeout_ms"`
 	} `json:"tcp_fallback"`
 }
 
@@ -123,10 +126,13 @@ func BindConfigFromFile(path string) ([]byte, BindConfig, error) {
 	}
 	tf := fc.TCPFallback
 	cfg.TCPFallback = TCPFallbackConfig{
-		Enabled:       tf.Enabled,
-		Force:         tf.Force,
-		SelfSNI:       tf.SelfSNI,
-		SendQueueSize: tf.SendQueueSize,
+		Enabled:          tf.Enabled,
+		Force:            tf.Force,
+		SelfSNI:          tf.SelfSNI,
+		SendQueueSize:    tf.SendQueueSize,
+		FailbackInterval: time.Duration(tf.FailbackIntervalMS) * time.Millisecond,
+		FailbackTimeout:  time.Duration(tf.FailbackTimeoutMS) * time.Millisecond,
+		IdleTimeout:      time.Duration(tf.IdleTimeoutMS) * time.Millisecond,
 	}
 	if tf.ListenAddr != "" {
 		if ap, err := netip.ParseAddrPort(tf.ListenAddr); err == nil {

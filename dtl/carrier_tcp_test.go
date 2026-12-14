@@ -1,6 +1,7 @@
 package dtl
 
 import (
+	"bufio"
 	"bytes"
 	"fmt"
 	"net"
@@ -145,6 +146,34 @@ func TestTCPCarrierFallback(t *testing.T) {
 	}
 	if !strings.HasPrefix(string(buf[:n]), "DECOY-BANNER") {
 		t.Fatalf("unexpected fallback response %q", buf[:n])
+	}
+}
+
+// TestTCPFramePaddingRoundTrip verifies that coalesced records with padding
+// frames are read back as the original DTL payloads.
+func TestTCPFramePaddingRoundTrip(t *testing.T) {
+	want := [][]byte{
+		[]byte("a"),
+		bytes.Repeat([]byte{0x11}, 100),
+		[]byte("hello"),
+		[]byte("after padding"),
+	}
+	var stream []byte
+	stream = appendDTLFrame(stream, want[0])
+	stream = appendDTLFrame(stream, want[1])
+	stream = appendDTLFrame(stream, want[2])
+	stream = appendPaddingFrame(stream, 300)
+	stream = appendDTLFrame(stream, want[3])
+
+	r := bufio.NewReader(bytes.NewReader(stream))
+	for i, w := range want {
+		got, err := readDTLFrame(r)
+		if err != nil {
+			t.Fatalf("frame %d: %v", i, err)
+		}
+		if !bytes.Equal(got, w) {
+			t.Fatalf("frame %d: got %d bytes, want %d", i, len(got), len(w))
+		}
 	}
 }
 

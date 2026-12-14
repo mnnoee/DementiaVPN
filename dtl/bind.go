@@ -121,10 +121,17 @@ type Bind struct {
 	lastHandshake atomic.Int64
 	lastSend      atomic.Int64
 	lastPeer      atomic.Pointer[Endpoint]
+	mark          atomic.Uint32
 	// canonicalPort is the endpoint port from configuration. UDP port hopping
 	// makes WireGuard roam to the hopped source port; the TCP fallback must
 	// dial the configured port instead.
 	canonicalPort atomic.Uint32
+	// listenPort is the local port the bind was opened on; failback reopens
+	// the UDP carrier there.
+	listenPort        atomic.Uint32
+	failbackBusy      atomic.Bool
+	lastFailbackProbe atomic.Int64
+	failbackWG        sync.WaitGroup
 
 	recvMark           atomic.Int64
 	sentSinceMark      atomic.Uint64
@@ -184,20 +191,25 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 				ListenAddr:    cfg.TCPFallback.ListenAddr,
 				FallbackAddr:  cfg.TCPFallback.FallbackAddr,
 				SendQueueSize: cfg.TCPFallback.SendQueueSize,
+				IdleTimeout:   cfg.TCPFallback.IdleTimeout,
 				Engine:        engine,
 			})
 		case cfg.TCPFallback.Enabled && cfg.TCPFallback.ListenAddr.IsValid():
 			// Server in dual-listen mode: UDP stays up while the TLS
 			// listener is available from the start, so a client can
 			// fall back without any action on this side.
-			carrier = newDualCarrier(newUDP(), NewTCPCarrier(TCPCarrierConfig{
+			tcp := NewTCPCarrier(TCPCarrierConfig{
 				Role:          "server",
 				SelfSNI:       cfg.TCPFallback.SelfSNI,
 				ListenAddr:    cfg.TCPFallback.ListenAddr,
 				FallbackAddr:  cfg.TCPFallback.FallbackAddr,
 				SendQueueSize: cfg.TCPFallback.SendQueueSize,
+				IdleTimeout:   cfg.TCPFallback.IdleTimeout,
 				Engine:        engine,
-			}))
+			})
+			dual := newDualCarrier(newUDP(), tcp)
+			tcp.cfg.OnPeerClose = dual.dropRoute
+			carrier = dual
 		default:
 			carrier = newUDP()
 		}
@@ -242,6 +254,15 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 	}
 	if cfg.PrewarmRatio <= 0 || cfg.PrewarmRatio >= 1 {
 		cfg.PrewarmRatio = 0.5
+	}
+	if cfg.TCPFallback.FailbackInterval <= 0 {
+		cfg.TCPFallback.FailbackInterval = 10 * time.Second
+	}
+	if cfg.TCPFallback.FailbackTimeout <= 0 {
+		cfg.TCPFallback.FailbackTimeout = 2 * time.Second
+	}
+	if cfg.TCPFallback.IdleTimeout <= 0 {
+		cfg.TCPFallback.IdleTimeout = defaultTCPIdleTimeout
 	}
 	if len(cfg.PaddingFragments) == 0 {
 		for _, d := range disguises {
@@ -345,6 +366,7 @@ func (b *Bind) maybeSwitchToTCP() {
 		ListenAddr:    b.cfg.TCPFallback.ListenAddr,
 		FallbackAddr:  b.cfg.TCPFallback.FallbackAddr,
 		SendQueueSize: b.cfg.TCPFallback.SendQueueSize,
+		IdleTimeout:   b.cfg.TCPFallback.IdleTimeout,
 		Engine:        b.engine,
 	})
 	if _, err := tcp.Open(0); err != nil {
@@ -354,12 +376,139 @@ func (b *Bind) maybeSwitchToTCP() {
 	b.setCarrier(tcp)
 }
 
+// maybeFailbackToUDP softly probes the UDP path while the TCP carrier is
+// active and returns to UDP as soon as it answers. The probe is a time-sync
+// request on a throwaway socket; it never touches the live TCP session.
+func (b *Bind) maybeFailbackToUDP() {
+	if !b.cfg.TCPFallback.Enabled || !b.tcpOnly() {
+		return
+	}
+	if b.cfg.TCPFallback.ListenAddr.IsValid() {
+		// Server side: the dual-listen session stays as it is.
+		return
+	}
+	now := time.Now().UnixNano()
+	if now-b.lastFailbackProbe.Load() < int64(b.cfg.TCPFallback.FailbackInterval) {
+		return
+	}
+	if !b.failbackBusy.CompareAndSwap(false, true) {
+		return
+	}
+	b.lastFailbackProbe.Store(now)
+	b.failbackWG.Add(1)
+	go func() {
+		defer b.failbackWG.Done()
+		defer b.failbackBusy.Store(false)
+		if b.probeUDP() {
+			b.switchBackToUDP()
+		}
+	}()
+}
+
+// probeUDP sends one authenticated time-sync request and waits for the
+// server's response. Any authenticated datagram from the server address is
+// enough: the UDP path works.
+func (b *Bind) probeUDP() bool {
+	ep := b.lastPeer.Load()
+	if ep == nil {
+		return false
+	}
+	sock, err := net.ListenUDP("udp", &net.UDPAddr{})
+	if err != nil {
+		return false
+	}
+	defer sock.Close()
+	if mark := b.mark.Load(); mark != 0 {
+		if err := applyMark(sock, mark); err != nil {
+			return false
+		}
+	}
+	keys := b.cache.currentKeys(b.now())
+	dst := b.probeDestination(ep.AddrPort, keys)
+	pkt, err := b.seal(keys, b.seq.Add(1)-1, FlagTimeSyncReq,
+		EncodeTimeSync(b.clock.NowUnixNano(), 0, 0), false)
+	if err != nil {
+		return false
+	}
+	if _, err := sock.WriteToUDPAddrPort(pkt, dst); err != nil {
+		return false
+	}
+	_ = sock.SetReadDeadline(time.Now().Add(b.cfg.TCPFallback.FailbackTimeout))
+	buf := make([]byte, 65535)
+	for {
+		n, addr, err := sock.ReadFromUDPAddrPort(buf)
+		if err != nil {
+			return false
+		}
+		if addr.Addr().Unmap() != dst.Addr().Unmap() {
+			continue
+		}
+		if b.probeResponseValid(buf[:n]) {
+			return true
+		}
+	}
+}
+
+// probeResponseValid authenticates a datagram without touching the replay
+// window, metrics or the clock: reachability is all the probe needs.
+func (b *Bind) probeResponseValid(pkt []byte) bool {
+	if len(pkt) < HeaderSize+1 {
+		return false
+	}
+	_, keys := b.cache.windowKeys(b.now())
+	for i := range keys {
+		for _, d := range b.disguises {
+			outerLen, ok := d.UnwrapData(pkt)
+			if !ok || outerLen < 0 || outerLen+HeaderSize > len(pkt) {
+				continue
+			}
+			if _, ok := OpenHeader(&keys[i].HeaderKey, pkt[:outerLen], pkt[outerLen:outerLen+HeaderSize]); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// probeDestination targets the UDP port the normal hopping path would use.
+func (b *Bind) probeDestination(addr netip.AddrPort, keys EpochKeys) netip.AddrPort {
+	if b.cfg.PortHopping {
+		return netip.AddrPortFrom(addr.Addr(), b.destinationPort(keys))
+	}
+	if p := uint16(b.canonicalPort.Load()); p != 0 {
+		return netip.AddrPortFrom(addr.Addr(), p)
+	}
+	return addr
+}
+
+// switchBackToUDP reopens the UDP carrier and closes the TCP one. wg0 keeps
+// running; only the transport under DTL changes.
+func (b *Bind) switchBackToUDP() {
+	if !b.tcpOnly() {
+		return
+	}
+	udp := NewUDPCarrier(b.cfg.SourcePortHopping)
+	if b.cfg.GracePeriod > 0 {
+		udp.grace = b.cfg.GracePeriod
+	}
+	if _, err := udp.Open(uint16(b.listenPort.Load())); err != nil {
+		if _, err := udp.Open(0); err != nil {
+			return
+		}
+	}
+	b.setCarrier(udp)
+	b.rotationsWithoutRx.Store(0)
+	b.metrics.reset()
+	b.markPairRotated()
+}
+
 // Open binds the carrier on port (zero picks an ephemeral port).
 func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	actual, err := b.getCarrier().Open(port)
 	if err != nil {
 		return nil, 0, err
 	}
+	b.listenPort.Store(uint32(actual))
 	if n := uint32(len(b.disguises)); n > 0 {
 		b.activeDisguise.Store(uint32(b.cache.currentKeys(b.now()).MimicProfileID) % n)
 		b.beginSlot()
@@ -375,11 +524,13 @@ func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 // Close closes the carrier and stops background goroutines.
 func (b *Bind) Close() error {
 	b.stopBackground()
+	b.failbackWG.Wait()
 	return b.getCarrier().Close()
 }
 
 // SetMark sets SO_MARK on the carrier sockets where supported.
 func (b *Bind) SetMark(mark uint32) error {
+	b.mark.Store(mark)
 	return b.getCarrier().SetMark(mark)
 }
 
@@ -1164,6 +1315,14 @@ func (d *dualCarrier) usesTCP(addr netip.AddrPort) bool {
 	defer d.mu.Unlock()
 	r, ok := d.peers[addr]
 	return ok && r.via == transportTCP
+}
+
+// dropRoute forgets a peer whose TCP session ended, so the routing table
+// does not accumulate dead entries.
+func (d *dualCarrier) dropRoute(addr netip.AddrPort) {
+	d.mu.Lock()
+	delete(d.peers, addr)
+	d.mu.Unlock()
 }
 
 func (d *dualCarrier) hasTCP() bool { return true }

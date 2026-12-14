@@ -16,6 +16,7 @@ import (
 	"fmt"
 	"io"
 	"math/big"
+	mrand "math/rand"
 	"net"
 	"net/netip"
 	"sync"
@@ -36,6 +37,12 @@ type TCPFallbackConfig struct {
 	ListenAddr    netip.AddrPort
 	FallbackAddr  netip.AddrPort
 	SendQueueSize int
+	// FailbackInterval and FailbackTimeout govern the soft UDP probe that
+	// runs while the client is on the TCP carrier.
+	FailbackInterval time.Duration
+	FailbackTimeout  time.Duration
+	// IdleTimeout reaps silent TCP peer sessions on the server.
+	IdleTimeout time.Duration
 }
 
 // TCPCarrierConfig configures a TCPCarrier.
@@ -46,9 +53,31 @@ type TCPCarrierConfig struct {
 	ListenAddr    netip.AddrPort
 	FallbackAddr  netip.AddrPort
 	SendQueueSize int
+	// IdleTimeout closes a peer session that received nothing for this long.
+	// Zero means defaultTCPIdleTimeout.
+	IdleTimeout time.Duration
+	// OnPeerClose is called after a peer session is removed (routing hints).
+	OnPeerClose func(netip.AddrPort)
 	// Engine derives the per-epoch ClientHello authentication token.
 	Engine *EpochEngine
 }
+
+const (
+	// defaultTCPIdleTimeout reaps client sessions that went silent for good.
+	defaultTCPIdleTimeout = 3 * time.Minute
+	// tcpFlushDelay is how long a small batch waits for more frames so one
+	// TLS record does not map 1:1 to one WireGuard packet.
+	tcpFlushDelay = 2 * time.Millisecond
+	// tcpCoalesceTarget flushes at the TLS plaintext record limit.
+	tcpCoalesceTarget = 16 * 1024
+	// tcpMinRecord is the floor for a record: tiny handshake/keepalive
+	// frames are padded up to a realistic TLS size.
+	tcpMinRecord = 512
+	// tcpRecordJitter randomizes the padded size in [min, min+jitter).
+	tcpRecordJitter = 256
+	// tcpFramePadding marks a padding frame: length | 0x8000, then padding.
+	tcpFramePadding = 0x8000
+)
 
 // Diagnostic counters for tests and troubleshooting.
 var (
@@ -77,6 +106,8 @@ type tcpPeer struct {
 	queue   chan []byte
 	done    chan struct{}
 	once    sync.Once
+	// rng drives record padding; only the writer goroutine touches it.
+	rng *mrand.Rand
 }
 
 func (p *tcpPeer) close() {
@@ -84,6 +115,9 @@ func (p *tcpPeer) close() {
 		close(p.done)
 		p.conn.Close()
 		p.carrier.removePeer(p)
+		if fn := p.carrier.cfg.OnPeerClose; fn != nil {
+			fn(p.addr)
+		}
 	})
 }
 
@@ -96,6 +130,7 @@ type TCPCarrier struct {
 	mu      sync.Mutex
 	ln      net.Listener
 	peers   map[netip.AddrPort]*tcpPeer
+	splices map[net.Conn]struct{}
 	mark    uint32
 	closed  bool
 	session *tcpSession
@@ -196,6 +231,7 @@ func (c *TCPCarrier) Open(port uint16) (uint16, error) {
 	}
 	c.session = &tcpSession{recv: make(chan tcpInbound, 1024), done: make(chan struct{})}
 	c.peers = make(map[netip.AddrPort]*tcpPeer)
+	c.splices = make(map[net.Conn]struct{})
 	c.closed = false
 	c.mu.Unlock()
 
@@ -270,6 +306,7 @@ func (c *TCPCarrier) handleInbound(conn net.Conn) {
 		conn:    tlsConn,
 		queue:   make(chan []byte, c.cfg.SendQueueSize),
 		done:    make(chan struct{}),
+		rng:     newPeerRNG(),
 	}
 	old := c.peers[remote]
 	c.peers[remote] = peer
@@ -411,7 +448,23 @@ func addrPortOf(addr net.Addr) (netip.AddrPort, bool) {
 // spliceFallback transparently proxies raw bytes to the decoy service without
 // resetting the connection or leaking a distinct timing profile.
 func (c *TCPCarrier) spliceFallback(conn net.Conn, buffered []byte) {
-	defer conn.Close()
+	c.mu.Lock()
+	if c.closed || c.session == nil {
+		c.mu.Unlock()
+		conn.Close()
+		return
+	}
+	if c.splices == nil {
+		c.splices = make(map[net.Conn]struct{})
+	}
+	c.splices[conn] = struct{}{}
+	c.mu.Unlock()
+	defer func() {
+		c.mu.Lock()
+		delete(c.splices, conn)
+		c.mu.Unlock()
+		conn.Close()
+	}()
 	if !c.cfg.FallbackAddr.IsValid() {
 		return
 	}
@@ -420,6 +473,14 @@ func (c *TCPCarrier) spliceFallback(conn net.Conn, buffered []byte) {
 		return
 	}
 	defer up.Close()
+	// Probes are short-lived; the deadline makes sure a silent scanner
+	// cannot pin this splice (and its FD) forever.
+	idle := c.cfg.IdleTimeout
+	if idle <= 0 {
+		idle = defaultTCPIdleTimeout
+	}
+	_ = conn.SetDeadline(time.Now().Add(idle))
+	_ = up.SetDeadline(time.Now().Add(idle))
 	if len(buffered) > 0 {
 		if _, err := up.Write(buffered); err != nil {
 			return
@@ -521,21 +582,73 @@ func (c *TCPCarrier) dialLocked(addr netip.AddrPort) (*tcpPeer, error) {
 		conn:    uconn,
 		queue:   make(chan []byte, c.cfg.SendQueueSize),
 		done:    make(chan struct{}),
+		rng:     newPeerRNG(),
 	}
 	c.peers[addr] = peer
 	c.startPeer(peer)
 	return peer, nil
 }
 
+// newPeerRNG seeds record padding per peer from the OS entropy source.
+func newPeerRNG() *mrand.Rand {
+	var seed [8]byte
+	_, _ = rand.Read(seed[:])
+	return mrand.New(mrand.NewSource(int64(binary.BigEndian.Uint64(seed[:]))))
+}
+
 func (c *TCPCarrier) startPeer(p *tcpPeer) {
+	idle := c.cfg.IdleTimeout
+	if idle <= 0 {
+		idle = defaultTCPIdleTimeout
+	}
 	go func() { // writer
+		var pending []byte
+		var timer *time.Timer
+		var timerC <-chan time.Time
+		flush := func() error {
+			if len(pending) == 0 {
+				return nil
+			}
+			if len(pending) < tcpMinRecord {
+				target := tcpMinRecord + p.rng.Intn(tcpRecordJitter)
+				pending = appendPaddingFrame(pending, target-len(pending))
+			}
+			_, err := p.conn.Write(pending)
+			if err == nil {
+				tcpFramesWritten.Add(1)
+			}
+			pending = pending[:0]
+			return err
+		}
 		for {
 			select {
 			case pkt := <-p.queue:
-				if err := writeDTLFrame(p.conn, pkt); err != nil {
+				pending = appendDTLFrame(pending, pkt)
+				if len(pending) >= tcpCoalesceTarget {
+					if err := flush(); err != nil {
+						p.close()
+						return
+					}
+					if timer != nil {
+						timer.Stop()
+						timerC = nil
+					}
+					continue
+				}
+				if timerC == nil {
+					if timer == nil {
+						timer = time.NewTimer(tcpFlushDelay)
+					} else {
+						timer.Reset(tcpFlushDelay)
+					}
+					timerC = timer.C
+				}
+			case <-timerC:
+				if err := flush(); err != nil {
 					p.close()
 					return
 				}
+				timerC = nil
 			case <-p.done:
 				return
 			}
@@ -544,11 +657,15 @@ func (c *TCPCarrier) startPeer(p *tcpPeer) {
 	go func() { // reader
 		br := bufio.NewReader(p.conn)
 		for {
+			// A peer that stopped sending is reaped instead of pinning
+			// a goroutine, an FD and a routing entry forever.
+			_ = p.conn.SetReadDeadline(time.Now().Add(idle))
 			payload, err := readDTLFrame(br)
 			if err != nil {
 				p.close()
 				return
 			}
+			_ = p.conn.SetReadDeadline(time.Time{})
 			select {
 			case p.session.recv <- tcpInbound{payload: payload, addr: p.addr}:
 			case <-p.session.done:
@@ -559,13 +676,32 @@ func (c *TCPCarrier) startPeer(p *tcpPeer) {
 	}()
 }
 
+// appendDTLFrame appends one length-prefixed DTL frame.
+func appendDTLFrame(dst, payload []byte) []byte {
+	dst = binary.BigEndian.AppendUint16(dst, uint16(len(payload)))
+	return append(dst, payload...)
+}
+
+// appendPaddingFrame appends a padding frame the reader discards. It keeps
+// small records from exposing tiny handshake/keepalive sizes.
+func appendPaddingFrame(dst []byte, n int) []byte {
+	for n > 0 {
+		chunk := n
+		if chunk > 0x7fff {
+			chunk = 0x7fff
+		}
+		dst = binary.BigEndian.AppendUint16(dst, uint16(tcpFramePadding|chunk))
+		dst = append(dst, make([]byte, chunk)...)
+		n -= chunk
+	}
+	return dst
+}
+
 func writeDTLFrame(w io.Writer, payload []byte) error {
 	if len(payload) > 0xffff {
 		return errors.New("dtl: frame too large")
 	}
-	buf := make([]byte, 2+len(payload))
-	binary.BigEndian.PutUint16(buf, uint16(len(payload)))
-	copy(buf[2:], payload)
+	buf := appendDTLFrame(nil, payload)
 	_, err := w.Write(buf)
 	if err == nil {
 		tcpFramesWritten.Add(1)
@@ -574,20 +710,30 @@ func writeDTLFrame(w io.Writer, payload []byte) error {
 }
 
 func readDTLFrame(r *bufio.Reader) ([]byte, error) {
-	var hdr [2]byte
-	if _, err := io.ReadFull(r, hdr[:]); err != nil {
-		return nil, err
+	for {
+		var hdr [2]byte
+		if _, err := io.ReadFull(r, hdr[:]); err != nil {
+			return nil, err
+		}
+		n := int(binary.BigEndian.Uint16(hdr[:]))
+		if n&tcpFramePadding != 0 {
+			if pad := n &^ tcpFramePadding; pad > 0 {
+				if _, err := io.CopyN(io.Discard, r, int64(pad)); err != nil {
+					return nil, err
+				}
+			}
+			continue
+		}
+		if n == 0 {
+			return nil, nil
+		}
+		payload := make([]byte, n)
+		if _, err := io.ReadFull(r, payload); err != nil {
+			return nil, err
+		}
+		tcpFramesRead.Add(1)
+		return payload, nil
 	}
-	n := int(binary.BigEndian.Uint16(hdr[:]))
-	if n == 0 {
-		return nil, nil
-	}
-	payload := make([]byte, n)
-	if _, err := io.ReadFull(r, payload); err != nil {
-		return nil, err
-	}
-	tcpFramesRead.Add(1)
-	return payload, nil
 }
 
 // enqueueDropHead pushes pkt, dropping the oldest element when full.
@@ -666,6 +812,8 @@ func (c *TCPCarrier) Close() error {
 	c.ln = nil
 	peers := c.peers
 	c.peers = nil
+	splices := c.splices
+	c.splices = nil
 	c.closed = true
 	c.mu.Unlock()
 	if s != nil {
@@ -676,6 +824,9 @@ func (c *TCPCarrier) Close() error {
 	}
 	for _, p := range peers {
 		p.close()
+	}
+	for conn := range splices {
+		_ = conn.Close()
 	}
 	return nil
 }

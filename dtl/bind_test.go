@@ -860,6 +860,183 @@ func TestTCPFallbackUsesCanonicalPort(t *testing.T) {
 	receivePayloadEqual(t, srv.receive, payload)
 }
 
+func waitFor(t *testing.T, timeout time.Duration, cond func() bool, what string) {
+	t.Helper()
+	deadline := time.Now().Add(timeout)
+	for !cond() {
+		if time.Now().After(deadline) {
+			t.Fatalf("timeout waiting for %s", what)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestTCPFailbackToUDP is the full UDP -> TCP -> UDP cycle: UDP dies, the
+// client moves to TCP, UDP comes back and the soft probe returns the client
+// to UDP without touching wg0 (in this test: without touching the Bind).
+func TestTCPFailbackToUDP(t *testing.T) {
+	srvCfg := testBindConfig()
+	srvCfg.TCPFallback = TCPFallbackConfig{
+		Enabled:       true,
+		SelfSNI:       "vpn.test.lab",
+		ListenAddr:    netip.MustParseAddrPort("127.0.0.1:0"),
+		SendQueueSize: 8,
+	}
+	srv := NewBind(testSecret(), srvCfg)
+	port := openTestBind(t, srv)
+
+	cliCfg := testBindConfig()
+	cliCfg.TCPFallback = TCPFallbackConfig{
+		Enabled:          true,
+		SelfSNI:          "vpn.test.lab",
+		SendQueueSize:    8,
+		FailbackInterval: 50 * time.Millisecond,
+		FailbackTimeout:  time.Second,
+	}
+	cliCfg.StallTimeoutMS = 100
+	cliCfg.StallBytes = 512
+	cli := NewBind(testSecret(), cliCfg)
+	openTestBind(t, cli)
+
+	serverAddr := &Endpoint{AddrPort: netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port)}
+	if _, err := cli.ParseEndpoint(serverAddr.AddrPort.String()); err != nil {
+		t.Fatal(err)
+	}
+
+	// Run the server's receive side like the device does: the failback probe
+	// is answered from inside Bind.receive, so it needs a live consumer.
+	type inbound struct {
+		payload []byte
+		ep      conn.Endpoint
+	}
+	inCh := make(chan inbound, 64)
+	go func() {
+		for {
+			buf := make([]byte, 2048)
+			sizes := []int{0}
+			eps := []conn.Endpoint{nil}
+			n, err := srv.receive([][]byte{buf}, sizes, eps)
+			if err != nil {
+				return
+			}
+			if n == 1 && sizes[0] > 0 {
+				inCh <- inbound{payload: append([]byte(nil), buf[:sizes[0]]...), ep: eps[0]}
+			}
+		}
+	}()
+
+	exchange := func(payload []byte) {
+		t.Helper()
+		if err := cli.Send([][]byte{payload}, serverAddr); err != nil {
+			t.Fatalf("send %q: %v", payload, err)
+		}
+		var ep conn.Endpoint
+		deadline := time.After(15 * time.Second)
+		for ep == nil {
+			select {
+			case in := <-inCh:
+				if bytes.Equal(in.payload, payload) {
+					ep = in.ep
+				}
+			case <-deadline:
+				t.Fatalf("server did not get %q", payload)
+			}
+		}
+		reply := append([]byte("re:"), payload...)
+		if err := srv.Send([][]byte{reply}, ep); err != nil {
+			t.Fatalf("reply %q: %v", reply, err)
+		}
+		receivePayloadEqual(t, cli.receive, reply)
+	}
+
+	exchange([]byte("udp-1"))
+
+	// Break server UDP, then let the stall FSM move the client to TCP.
+	dc := dualCarrierOf(t, srv)
+	dc.udp.mu.Lock()
+	udpSock := dc.udp.udp
+	dc.udp.mu.Unlock()
+	if udpSock == nil {
+		t.Fatal("server UDP socket is not open")
+	}
+	if err := udpSock.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 3; i++ {
+		_ = cli.Send([][]byte{bytes.Repeat([]byte{0xA5}, 256)}, serverAddr)
+	}
+	waitFor(t, 15*time.Second, func() bool {
+		_, ok := cli.getCarrier().(*TCPCarrier)
+		return ok
+	}, "client switch to TCP")
+	exchange([]byte("tcp-1"))
+
+	// Restore server UDP on the same port and start its pump again.
+	newSock, err := net.ListenUDP("udp", &net.UDPAddr{Port: int(port)})
+	if err != nil {
+		t.Fatalf("reopen server UDP: %v", err)
+	}
+	dc.udp.mu.Lock()
+	dc.udp.udp = newSock
+	dc.udp.mu.Unlock()
+	dc.mu.Lock()
+	recv, done := dc.recv, dc.done
+	dc.mu.Unlock()
+	dc.wg.Add(1)
+	go dc.pump(dc.udp, transportUDP, recv, done)
+
+	// The soft probe must notice UDP and move the client back.
+	waitFor(t, 15*time.Second, func() bool {
+		_, ok := cli.getCarrier().(*UDPCarrier)
+		return ok
+	}, "client failback to UDP")
+	exchange([]byte("udp-2"))
+}
+
+// TestTCPServerReapsIdleSession checks that a silent TCP peer is closed by
+// the read deadline and removed from both the peer and routing maps.
+func TestTCPServerReapsIdleSession(t *testing.T) {
+	srvCfg := testBindConfig()
+	srvCfg.TCPFallback = TCPFallbackConfig{
+		Enabled:       true,
+		SelfSNI:       "vpn.test.lab",
+		ListenAddr:    netip.MustParseAddrPort("127.0.0.1:0"),
+		SendQueueSize: 8,
+		IdleTimeout:   150 * time.Millisecond,
+	}
+	srv := NewBind(testSecret(), srvCfg)
+	port := openTestBind(t, srv)
+	dc := dualCarrierOf(t, srv)
+
+	cliCfg := testBindConfig()
+	cliCfg.TCPFallback = TCPFallbackConfig{Enabled: true, Force: true, SelfSNI: "vpn.test.lab", SendQueueSize: 8}
+	cli := NewBind(testSecret(), cliCfg)
+	openTestBind(t, cli)
+
+	payload := []byte("idle peer")
+	serverAddr := &Endpoint{AddrPort: netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port)}
+	if err := cli.Send([][]byte{payload}, serverAddr); err != nil {
+		t.Fatal(err)
+	}
+	receivePayloadEqual(t, srv.receive, payload)
+
+	peerCount := func() int {
+		dc.tcp.mu.Lock()
+		defer dc.tcp.mu.Unlock()
+		return len(dc.tcp.peers)
+	}
+	routeCount := func() int {
+		dc.mu.Lock()
+		defer dc.mu.Unlock()
+		return len(dc.peers)
+	}
+	if peerCount() != 1 || routeCount() != 1 {
+		t.Fatalf("before reap: peers=%d routes=%d, want 1/1", peerCount(), routeCount())
+	}
+	waitFor(t, 5*time.Second, func() bool { return peerCount() == 0 && routeCount() == 0 },
+		"idle TCP session cleanup")
+}
+
 // TestCarrierReopenAfterClose mirrors device.BindUpdate: the same Bind (and
 // the same carrier objects) is closed and reopened when listen_port is set.
 func TestCarrierReopenAfterClose(t *testing.T) {

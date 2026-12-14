@@ -62,12 +62,15 @@ type TomlConfig struct {
 			NTSServers      []string `toml:"nts_servers"`
 		} `toml:"vrtc"`
 		TCPFallback struct {
-			Enabled       bool   `toml:"enabled"`
-			Force         bool   `toml:"force"`
-			SelfSNI       string `toml:"self_sni"`
-			ListenAddr    string `toml:"listen_addr"`
-			FallbackAddr  string `toml:"fallback_addr"`
-			SendQueueSize int    `toml:"send_queue_size"`
+			Enabled          bool   `toml:"enabled"`
+			Force            bool   `toml:"force"`
+			SelfSNI          string `toml:"self_sni"`
+			ListenAddr       string `toml:"listen_addr"`
+			FallbackAddr     string `toml:"fallback_addr"`
+			SendQueueSize    int    `toml:"send_queue_size"`
+			FailbackInterval string `toml:"failback_interval"`
+			FailbackTimeout  string `toml:"failback_timeout"`
+			IdleTimeout      string `toml:"idle_timeout"`
 		} `toml:"tcp_fallback"`
 	} `toml:"dtl"`
 	Ephemeral struct {
@@ -211,6 +214,15 @@ func BindConfigFromTOML(path string) ([]byte, BindConfig, error) {
 		Force:         tf.Force,
 		SelfSNI:       tf.SelfSNI,
 		SendQueueSize: tf.SendQueueSize,
+	}
+	if cfg.TCPFallback.FailbackInterval, err = parseDurationField("failback_interval", tf.FailbackInterval); err != nil {
+		return nil, BindConfig{}, err
+	}
+	if cfg.TCPFallback.FailbackTimeout, err = parseDurationField("failback_timeout", tf.FailbackTimeout); err != nil {
+		return nil, BindConfig{}, err
+	}
+	if cfg.TCPFallback.IdleTimeout, err = parseDurationField("idle_timeout", tf.IdleTimeout); err != nil {
+		return nil, BindConfig{}, err
 	}
 	if tf.ListenAddr != "" {
 		ap, err := netip.ParseAddrPort(tf.ListenAddr)
