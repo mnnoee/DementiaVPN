@@ -1,0 +1,188 @@
+package dtl
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"net/netip"
+	"testing"
+	"time"
+
+	"dementia/conn"
+)
+
+func testSecret() []byte { return bytes.Repeat([]byte{0x42}, 32) }
+
+func testBindConfig() BindConfig {
+	return BindConfig{Epoch: EpochConfig{PortSpan: 0}}
+}
+
+func openTestBind(t *testing.T, b *Bind) uint16 {
+	t.Helper()
+	_, port, err := b.Open(0)
+	if err != nil {
+		t.Fatalf("open bind: %v", err)
+	}
+	t.Cleanup(func() { b.Close() })
+	return port
+}
+
+func receiveOne(t *testing.T, fn conn.ReceiveFunc) ([]byte, bool) {
+	t.Helper()
+	buf := make([]byte, 2048)
+	sizes := []int{0}
+	eps := []conn.Endpoint{nil}
+	n, err := fn([][]byte{buf}, sizes, eps)
+	if err != nil {
+		t.Fatalf("receive: %v", err)
+	}
+	if n != 1 {
+		t.Fatalf("receive returned %d packets, want 1", n)
+	}
+	if sizes[0] == 0 {
+		return nil, false
+	}
+	return append([]byte(nil), buf[:sizes[0]]...), true
+}
+
+func endpointFor(t *testing.T, b *Bind, port uint16) conn.Endpoint {
+	t.Helper()
+	ep, err := b.ParseEndpoint(fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		t.Fatalf("parse endpoint: %v", err)
+	}
+	return ep
+}
+
+func TestBindLoopback(t *testing.T) {
+	a := NewBind(testSecret(), testBindConfig())
+	b := NewBind(testSecret(), testBindConfig())
+	openTestBind(t, a)
+	portB := openTestBind(t, b)
+	fnsB, _, err := b.Open(0) // already open: must fail
+	if err == nil {
+		t.Fatal("second Open on the same bind succeeded")
+	}
+	_ = fnsB
+
+	ep := endpointFor(t, b, portB)
+	for _, size := range []int{32, 100, 500, 1200, 1312} {
+		payload := bytes.Repeat([]byte{byte(size)}, size)
+		if err := a.Send([][]byte{payload}, ep); err != nil {
+			t.Fatalf("send %d bytes: %v", size, err)
+		}
+		got, ok := receiveOne(t, b.receive)
+		if !ok {
+			t.Fatalf("receive %d bytes: packet rejected", size)
+		}
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("receive %d bytes: payload mismatch (%d bytes)", size, len(got))
+		}
+	}
+}
+
+func TestBindWrongSecret(t *testing.T) {
+	a := NewBind(testSecret(), testBindConfig())
+	b := NewBind(bytes.Repeat([]byte{0x43}, 32), testBindConfig())
+	openTestBind(t, a)
+	portB := openTestBind(t, b)
+
+	if err := a.Send([][]byte{[]byte("hello")}, endpointFor(t, b, portB)); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := receiveOne(t, b.receive); ok {
+		t.Fatal("packet decrypted with a wrong secret")
+	}
+}
+
+func TestBindReplay(t *testing.T) {
+	a := NewBind(testSecret(), testBindConfig())
+	b := NewBind(testSecret(), testBindConfig())
+	openTestBind(t, a)
+	portB := openTestBind(t, b)
+	dst := netip.MustParseAddrPort(fmt.Sprintf("127.0.0.1:%d", portB))
+
+	keys := a.engine.Keys(a.engine.EpochAt(time.Now()))
+	payload := []byte("replay me")
+	first, err := a.seal(keys, 7, FlagData, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := a.seal(keys, 7, FlagData, payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a.mu.Lock()
+	udp := a.udp
+	a.mu.Unlock()
+	if _, err := udp.WriteToUDPAddrPort(first, dst); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := udp.WriteToUDPAddrPort(second, dst); err != nil {
+		t.Fatal(err)
+	}
+
+	if got, ok := receiveOne(t, b.receive); !ok || !bytes.Equal(got, payload) {
+		t.Fatal("first packet was not accepted")
+	}
+	if _, ok := receiveOne(t, b.receive); ok {
+		t.Fatal("replayed packet was accepted")
+	}
+}
+
+func TestBindPortHopping(t *testing.T) {
+	b := NewBind(testSecret(), testBindConfig())
+	portB := openTestBind(t, b)
+
+	cfg := testBindConfig()
+	cfg.PortHopping = true
+	cfg.Epoch.BasePort = portB
+	cfg.Epoch.PortSpan = 1
+	a := NewBind(testSecret(), cfg)
+	openTestBind(t, a)
+
+	// Deliberately wrong destination port: hopping must override it.
+	wrong := &Endpoint{AddrPort: netip.MustParseAddrPort("127.0.0.1:9")}
+	payload := []byte("hopped")
+	if err := a.Send([][]byte{payload}, wrong); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := receiveOne(t, b.receive)
+	if !ok || !bytes.Equal(got, payload) {
+		t.Fatal("packet did not arrive through the hopped port")
+	}
+}
+
+func TestBindMTUGuard(t *testing.T) {
+	a := NewBind(testSecret(), testBindConfig())
+	b := NewBind(testSecret(), testBindConfig())
+	openTestBind(t, a)
+	portB := openTestBind(t, b)
+
+	err := a.Send([][]byte{make([]byte, MaxUDPPayload)}, endpointFor(t, b, portB))
+	if !errors.Is(err, ErrPacketTooLarge) {
+		t.Fatalf("oversized packet error = %v, want ErrPacketTooLarge", err)
+	}
+}
+
+func TestSealPacketBounds(t *testing.T) {
+	a := NewBind(testSecret(), testBindConfig())
+	keys := a.engine.Keys(a.engine.EpochAt(time.Now()))
+	pkt, err := a.seal(keys, 1, FlagData, make([]byte, 1000))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pkt) > MaxUDPPayload {
+		t.Fatalf("sealed packet %d bytes exceeds %d", len(pkt), MaxUDPPayload)
+	}
+	if len(pkt) < 1000+MinOuterHeader+HeaderSize {
+		t.Fatalf("sealed packet %d bytes is too short", len(pkt))
+	}
+}
+
+func TestParseEndpointErrors(t *testing.T) {
+	b := NewBind(testSecret(), testBindConfig())
+	if _, err := b.ParseEndpoint("not-an-endpoint"); err == nil {
+		t.Fatal("invalid endpoint accepted")
+	}
+}

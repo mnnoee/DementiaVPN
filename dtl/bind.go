@@ -1,0 +1,329 @@
+package dtl
+
+import (
+	"crypto/rand"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+	mrand "math/rand"
+	"net"
+	"net/netip"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"dementia/conn"
+	"dementia/replay"
+)
+
+// ErrPacketTooLarge is returned when the wrapped packet would exceed the
+// configured maximum UDP payload. Sending it would cause IP fragmentation.
+var ErrPacketTooLarge = errors.New("dtl: wrapped packet exceeds maximum UDP payload")
+
+// BindConfig configures a DementiaBind. Both peers must share the same
+// MasterSecret and the same epoch/profile settings.
+type BindConfig struct {
+	Epoch     EpochConfig
+	Templates []MimicTemplate
+	Profile   *TrafficProfile
+	// PortHopping replaces the destination port with the epoch port.
+	PortHopping bool
+	// PaddingFragments are real packet snippets used to fill padding.
+	PaddingFragments [][]byte
+	// MaxPacketSize caps the outer UDP payload. Zero means MaxUDPPayload.
+	MaxPacketSize int
+}
+
+// Bind implements conn.Bind: a UDP transport that wraps WireGuard datagrams
+// into DTL packets and unwraps them on receive.
+type Bind struct {
+	engine *EpochEngine
+	cfg    BindConfig
+
+	mu   sync.Mutex
+	udp  *net.UDPConn
+	mark uint32
+
+	seq atomic.Uint64
+
+	replayMu sync.Mutex
+	replay   map[replayKey]*replay.Filter
+}
+
+type replayKey struct {
+	addr  netip.AddrPort
+	epoch uint64
+}
+
+var _ conn.Bind = (*Bind)(nil)
+
+// NewBind creates a DementiaBind. It does not open a socket until Open.
+func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
+	if len(cfg.Templates) == 0 {
+		cfg.Templates = DefaultTemplates()
+	}
+	if cfg.Profile == nil {
+		cfg.Profile = DefaultTrafficProfile()
+	}
+	if cfg.Epoch.ProfileCount == 0 {
+		cfg.Epoch.ProfileCount = len(cfg.Templates)
+	}
+	if cfg.MaxPacketSize <= 0 || cfg.MaxPacketSize > MaxUDPPayload {
+		cfg.MaxPacketSize = MaxUDPPayload
+	}
+	if len(cfg.PaddingFragments) == 0 {
+		for i := range cfg.Templates {
+			cfg.PaddingFragments = append(cfg.PaddingFragments, cfg.Templates[i].Header)
+		}
+	}
+	return &Bind{
+		engine: NewEpochEngine(masterSecret, cfg.Epoch),
+		cfg:    cfg,
+		replay: make(map[replayKey]*replay.Filter),
+	}
+}
+
+// Open binds a UDP socket on port (zero picks an ephemeral port).
+func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.udp != nil {
+		return nil, 0, conn.ErrBindAlreadyOpen
+	}
+	udp, err := net.ListenUDP("udp", &net.UDPAddr{Port: int(port)})
+	if err != nil {
+		return nil, 0, err
+	}
+	if b.mark != 0 {
+		if err := applyMark(udp, b.mark); err != nil {
+			udp.Close()
+			return nil, 0, err
+		}
+	}
+	b.udp = udp
+	actual := udp.LocalAddr().(*net.UDPAddr).Port
+	return []conn.ReceiveFunc{b.receive}, uint16(actual), nil
+}
+
+// Close closes the UDP socket.
+func (b *Bind) Close() error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.udp == nil {
+		return nil
+	}
+	err := b.udp.Close()
+	b.udp = nil
+	return err
+}
+
+// SetMark sets SO_MARK on the socket where the platform supports it.
+func (b *Bind) SetMark(mark uint32) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.mark = mark
+	if b.udp == nil {
+		return nil
+	}
+	return applyMark(b.udp, mark)
+}
+
+// BatchSize reports how many datagrams Send may receive at once.
+func (b *Bind) BatchSize() int { return 1 }
+
+// ParseEndpoint parses an "ip:port" endpoint.
+func (b *Bind) ParseEndpoint(s string) (conn.Endpoint, error) {
+	ap, err := netip.ParseAddrPort(s)
+	if err != nil {
+		return nil, err
+	}
+	return &Endpoint{AddrPort: ap}, nil
+}
+
+// Send wraps every buffer into a DTL packet and writes it to the peer.
+func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
+	e, ok := ep.(*Endpoint)
+	if !ok {
+		return conn.ErrWrongEndpointType
+	}
+	keys := b.engine.Keys(b.engine.EpochAt(time.Now()))
+	dst := e.AddrPort
+	if b.cfg.PortHopping {
+		dst = netip.AddrPortFrom(dst.Addr(), keys.ActivePort)
+	}
+
+	b.mu.Lock()
+	udp := b.udp
+	b.mu.Unlock()
+	if udp == nil {
+		return net.ErrClosed
+	}
+	for _, buf := range bufs {
+		seq := b.seq.Add(1) - 1
+		pkt, err := b.seal(keys, seq, FlagData, buf)
+		if err != nil {
+			return err
+		}
+		if _, err := udp.WriteToUDPAddrPort(pkt, dst); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// receive reads one datagram, unwraps it and hands the WireGuard payload to
+// the device. Invalid packets are consumed with a zero size instead of
+// surfacing an error, so the receive loop keeps running.
+func (b *Bind) receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
+	b.mu.Lock()
+	udp := b.udp
+	b.mu.Unlock()
+	if udp == nil {
+		return 0, net.ErrClosed
+	}
+	if len(bufs) == 0 {
+		return 0, nil
+	}
+	n, addr, err := udp.ReadFromUDPAddrPort(bufs[0])
+	if err != nil {
+		return 0, err
+	}
+	sizes[0] = 0
+	eps[0] = &Endpoint{AddrPort: addr}
+
+	inner, _, ok := b.openPacket(bufs[0][:n], addr)
+	if !ok {
+		return 1, nil
+	}
+	copy(bufs[0], inner)
+	sizes[0] = len(inner)
+	return 1, nil
+}
+
+// seal wraps a WireGuard payload into an outer mimic header, an encrypted
+// DTL header, the payload itself and confabulation padding.
+func (b *Bind) seal(keys EpochKeys, seq uint64, flags uint8, payload []byte) ([]byte, error) {
+	tmpl := &b.cfg.Templates[int(keys.MimicProfileID)%len(b.cfg.Templates)]
+	outer, err := tmpl.Build(rand.Reader)
+	if err != nil {
+		return nil, err
+	}
+	hdr := SealHeader(&keys.HeaderKey, outer, HeaderFields{
+		EpochOffset:    0,
+		Flags:          flags,
+		RealPayloadLen: uint16(len(payload)),
+		NonceSeq:       seq,
+	})
+
+	base := len(outer) + HeaderSize + len(payload)
+	if base > b.cfg.MaxPacketSize {
+		return nil, fmt.Errorf("%w: %d > %d", ErrPacketTooLarge, base, b.cfg.MaxPacketSize)
+	}
+	target := base
+	rng := packetRNG(keys, seq)
+	if b.cfg.Profile != nil {
+		target = b.cfg.Profile.PaddedSize(rng, base)
+	}
+	if target > b.cfg.MaxPacketSize {
+		target = b.cfg.MaxPacketSize
+	}
+	if target < base {
+		target = base
+	}
+
+	pkt := make([]byte, target)
+	copy(pkt, outer)
+	copy(pkt[len(outer):], hdr[:])
+	copy(pkt[len(outer)+HeaderSize:], payload)
+	FillPadding(pkt[base:], b.cfg.PaddingFragments, rng)
+	return pkt, nil
+}
+
+// openPacket tries the three epochs of the receive window and returns the
+// first whose AuthTag validates.
+func (b *Bind) openPacket(pkt []byte, addr netip.AddrPort) (inner []byte, epochID uint64, ok bool) {
+	if len(pkt) < MinOuterHeader+HeaderSize {
+		return nil, 0, false
+	}
+	cur := b.engine.EpochAt(time.Now())
+	window := b.engine.Window(cur)
+	var tried [3]uint64
+	for i, id := range window {
+		duplicate := false
+		for j := 0; j < i; j++ {
+			if tried[j] == id {
+				duplicate = true
+				break
+			}
+		}
+		if duplicate {
+			continue
+		}
+		tried[i] = id
+
+		keys := b.engine.Keys(id)
+		tmpl := &b.cfg.Templates[int(keys.MimicProfileID)%len(b.cfg.Templates)]
+		outerLen := len(tmpl.Header)
+		if len(pkt) < outerLen+HeaderSize {
+			continue
+		}
+		fields, valid := OpenHeader(&keys.HeaderKey, pkt[:outerLen], pkt[outerLen:outerLen+HeaderSize])
+		if !valid {
+			continue
+		}
+		start := outerLen + HeaderSize
+		end := start + int(fields.RealPayloadLen)
+		if end > len(pkt) {
+			continue
+		}
+		if !b.acceptReplay(addr, id, fields.NonceSeq) {
+			return nil, 0, false
+		}
+		return pkt[start:end], id, true
+	}
+	return nil, 0, false
+}
+
+// acceptReplay applies a 64-bit sliding window per (peer, epoch).
+func (b *Bind) acceptReplay(addr netip.AddrPort, epoch, seq uint64) bool {
+	b.replayMu.Lock()
+	defer b.replayMu.Unlock()
+	key := replayKey{addr: addr, epoch: epoch}
+	filter := b.replay[key]
+	if filter == nil {
+		filter = new(replay.Filter)
+		b.replay[key] = filter
+	}
+	if !filter.ValidateCounter(seq, math.MaxUint64) {
+		return false
+	}
+	for k := range b.replay {
+		if k.epoch < epoch && epoch-k.epoch > 3 {
+			delete(b.replay, k)
+		}
+	}
+	return true
+}
+
+func packetRNG(keys EpochKeys, seq uint64) *mrand.Rand {
+	seed := binary.BigEndian.Uint64(keys.PadSeed[:8]) ^ seq*0x9e3779b97f4a7c15
+	return mrand.New(mrand.NewSource(int64(seed)))
+}
+
+// Endpoint is a UDP endpoint with the source cache required by conn.Endpoint.
+type Endpoint struct {
+	netip.AddrPort
+}
+
+var _ conn.Endpoint = (*Endpoint)(nil)
+
+func (e *Endpoint) ClearSrc()           {}
+func (e *Endpoint) SrcToString() string { return "" }
+func (e *Endpoint) DstToString() string { return e.AddrPort.String() }
+func (e *Endpoint) DstToBytes() []byte {
+	b, _ := e.AddrPort.MarshalBinary()
+	return b
+}
+func (e *Endpoint) DstIP() netip.Addr { return e.AddrPort.Addr() }
+func (e *Endpoint) SrcIP() netip.Addr { return netip.Addr{} }
