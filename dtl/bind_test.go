@@ -402,3 +402,54 @@ func TestSocketRotationRetiresOldSockets(t *testing.T) {
 		t.Fatal("previous epoch socket was retired too early")
 	}
 }
+
+func TestStallRotation(t *testing.T) {
+	cfg := testBindConfig()
+	cfg.PortHopping = true
+	cfg.SourcePortHopping = true
+	cfg.Epoch.BasePort = 20000
+	cfg.Epoch.PortSpan = 100
+	cfg.StallTimeoutMS = 1000
+	cfg.StallBytes = 1024
+	a := NewBind(testSecret(), cfg)
+	openTestBind(t, a)
+
+	keys := a.cache.currentKeys(time.Now())
+
+	// Before any authenticated receive, a stall must not rotate.
+	a.recvMark.Store(0)
+	a.sentSinceMark.Store(4096)
+	a.maybeRotate(keys)
+	if a.portOverride.Load() != 0 {
+		t.Fatal("rotated before any authenticated receive")
+	}
+
+	a.mu.Lock()
+	first := a.hopper.current
+	a.mu.Unlock()
+
+	// A silent peer while sending triggers rotation.
+	a.recvMark.Store(time.Now().Add(-2 * time.Second).UnixNano())
+	a.sentSinceMark.Store(4096)
+	a.maybeRotate(keys)
+
+	ov := a.portOverride.Load()
+	if ov == 0 {
+		t.Fatal("destination port was not overridden")
+	}
+	if port := uint16(ov - 1); port < 20000 || port >= 20100 {
+		t.Fatalf("override port %d outside the pool", port)
+	}
+	a.mu.Lock()
+	rotated := a.hopper.current
+	a.mu.Unlock()
+	if rotated == first {
+		t.Fatal("source port was not rotated")
+	}
+
+	// Receiving again clears the override.
+	a.markReceived()
+	if a.portOverride.Load() != 0 {
+		t.Fatal("override not cleared after a successful receive")
+	}
+}

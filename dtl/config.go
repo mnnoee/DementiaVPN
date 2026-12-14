@@ -27,6 +27,8 @@ type FileConfig struct {
 	ProbeDefense      bool `json:"probe_defense"`
 	DecoyBurst        int  `json:"decoy_burst"`
 	SourcePortHopping bool `json:"source_port_hopping"`
+	StallTimeoutMS    int  `json:"stall_timeout_ms"`
+	StallBytes        int  `json:"stall_bytes"`
 }
 
 // BindConfigFromFile parses a Dementia JSON config file and returns the
@@ -58,6 +60,8 @@ func BindConfigFromFile(path string) ([]byte, BindConfig, error) {
 		SourcePortHopping: fc.SourcePortHopping,
 		ProbeDefense:      fc.ProbeDefense,
 		DecoyBurst:        fc.DecoyBurst,
+		StallTimeoutMS:    fc.StallTimeoutMS,
+		StallBytes:        fc.StallBytes,
 	}
 	return secret, cfg, nil
 }

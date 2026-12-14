@@ -18,20 +18,22 @@ type inboundPacket struct {
 // hopper owns the socket set used for source port rotation. All fields except
 // the channels are guarded by Bind.mu.
 type hopper struct {
-	incoming chan inboundPacket
-	done     chan struct{}
-	sockets  map[*net.UDPConn]uint64 // socket -> epoch it was opened for
-	current  *net.UDPConn
-	epoch    uint64
+	incoming   chan inboundPacket
+	done       chan struct{}
+	sockets    map[*net.UDPConn]uint64 // socket -> rotation generation
+	current    *net.UDPConn
+	epoch      uint64
+	generation uint64
 }
 
 func newHopper(first *net.UDPConn, epoch uint64) *hopper {
 	return &hopper{
-		incoming: make(chan inboundPacket, 128),
-		done:     make(chan struct{}),
-		sockets:  map[*net.UDPConn]uint64{first: epoch},
-		current:  first,
-		epoch:    epoch,
+		incoming:   make(chan inboundPacket, 128),
+		done:       make(chan struct{}),
+		sockets:    map[*net.UDPConn]uint64{first: 1},
+		current:    first,
+		epoch:      epoch,
+		generation: 1,
 	}
 }
 
@@ -61,8 +63,7 @@ func (b *Bind) startReader(c *net.UDPConn, h *hopper) {
 }
 
 // socketForEpoch returns the sending socket for epoch, opening a fresh socket
-// (and thus a fresh source port) when the epoch changes. Sockets older than
-// one epoch are retired.
+// (and thus a fresh source port) when the epoch changes.
 func (b *Bind) socketForEpoch(epoch uint64) (*net.UDPConn, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
@@ -73,6 +74,28 @@ func (b *Bind) socketForEpoch(epoch uint64) (*net.UDPConn, error) {
 	if h.current != nil && h.epoch == epoch {
 		return h.current, nil
 	}
+	c, err := b.rotateLocked(h)
+	if err != nil {
+		return nil, err
+	}
+	h.epoch = epoch
+	return c, nil
+}
+
+// rotateSourcePort forces a new local UDP port without changing the epoch.
+func (b *Bind) rotateSourcePort() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	h := b.hopper
+	if h == nil {
+		return
+	}
+	_, _ = b.rotateLocked(h)
+}
+
+// rotateLocked opens a new socket and retires sockets older than one
+// generation. b.mu must be held.
+func (b *Bind) rotateLocked(h *hopper) (*net.UDPConn, error) {
 	c, err := net.ListenUDP("udp", &net.UDPAddr{Port: 0})
 	if err != nil {
 		return nil, err
@@ -83,12 +106,13 @@ func (b *Bind) socketForEpoch(epoch uint64) (*net.UDPConn, error) {
 			return nil, err
 		}
 	}
-	h.sockets[c] = epoch
+	gen := h.generation + 1
+	h.generation = gen
+	h.sockets[c] = gen
 	h.current = c
-	h.epoch = epoch
 	b.startReader(c, h)
-	for old, oldEpoch := range h.sockets {
-		if old != c && oldEpoch+1 < epoch {
+	for old, oldGen := range h.sockets {
+		if old != c && oldGen+1 < gen {
 			old.Close()
 			delete(h.sockets, old)
 		}
@@ -114,6 +138,7 @@ func (b *Bind) receiveHopped(h *hopper, bufs [][]byte, sizes []int, eps []conn.E
 		}
 		copy(bufs[0], inner)
 		sizes[0] = len(inner)
+		b.markReceived()
 		return 1, nil
 	case <-h.done:
 		return 0, net.ErrClosed

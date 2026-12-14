@@ -45,6 +45,10 @@ type BindConfig struct {
 	// ChaosMinMS and ChaosMaxMS bound the decoy interval. Defaults: 150, 2400.
 	ChaosMinMS int
 	ChaosMaxMS int
+	// StallTimeoutMS and StallBytes trigger an early port rotation when the
+	// peer has gone silent while we keep sending. Defaults: 3000 ms, 8192 B.
+	StallTimeoutMS int
+	StallBytes     int
 	// PaddingFragments are real packet snippets used to fill padding.
 	PaddingFragments [][]byte
 	// MaxPacketSize caps the outer UDP payload. Zero means MaxUDPPayload.
@@ -74,6 +78,11 @@ type Bind struct {
 	lastHandshake atomic.Int64
 	lastSend      atomic.Int64
 	lastPeer      atomic.Pointer[Endpoint]
+
+	recvMark      atomic.Int64
+	sentSinceMark atomic.Uint64
+	portOverride  atomic.Uint32
+	rotating      atomic.Bool
 
 	chaosMu   sync.Mutex
 	chaosDone chan struct{}
@@ -120,6 +129,12 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 		if cfg.ChaosMaxMS < cfg.ChaosMinMS {
 			cfg.ChaosMaxMS = cfg.ChaosMinMS
 		}
+	}
+	if cfg.StallTimeoutMS <= 0 {
+		cfg.StallTimeoutMS = 3000
+	}
+	if cfg.StallBytes <= 0 {
+		cfg.StallBytes = 8192
 	}
 	if len(cfg.PaddingFragments) == 0 {
 		for i := range cfg.Templates {
@@ -226,9 +241,14 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 		return conn.ErrWrongEndpointType
 	}
 	keys := b.cache.currentKeys(time.Now())
+	b.maybeRotate(keys)
 	dst := e.AddrPort
 	if b.cfg.PortHopping {
-		dst = netip.AddrPortFrom(dst.Addr(), keys.ActivePort)
+		port := keys.ActivePort
+		if ov := b.portOverride.Load(); ov != 0 {
+			port = uint16(ov - 1)
+		}
+		dst = netip.AddrPortFrom(dst.Addr(), port)
 	}
 
 	udp, err := b.sendSocket(keys.EpochID)
@@ -238,6 +258,7 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	b.lastPeer.Store(e)
 	b.lastSend.Store(time.Now().UnixNano())
 	for _, buf := range bufs {
+		b.sentSinceMark.Add(uint64(len(buf)))
 		if b.cfg.DecoyBurst > 0 && isHandshakeInitiation(buf) && b.claimHandshakeBurst() {
 			for i := 0; i < b.cfg.DecoyBurst; i++ {
 				decoy, err := b.seal(keys, b.seq.Add(1)-1, FlagDecoy, nil)
@@ -292,6 +313,7 @@ func (b *Bind) receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, er
 	}
 	copy(bufs[0], inner)
 	sizes[0] = len(inner)
+	b.markReceived()
 	return 1, nil
 }
 
@@ -307,6 +329,49 @@ func (b *Bind) sendSocket(epoch uint64) (*net.UDPConn, error) {
 		return nil, net.ErrClosed
 	}
 	return b.udp, nil
+}
+
+// markReceived records an authenticated inbound packet and clears the stall
+// state.
+func (b *Bind) markReceived() {
+	b.recvMark.Store(time.Now().UnixNano())
+	b.sentSinceMark.Store(0)
+	b.portOverride.Store(0)
+}
+
+// maybeRotate detects a silent peer while we keep sending and forces a fresh
+// source/destination port pair, mimicking a client restarting its session.
+func (b *Bind) maybeRotate(keys EpochKeys) {
+	last := b.recvMark.Load()
+	if last == 0 {
+		// No authenticated packet has ever arrived; nothing to compare to.
+		return
+	}
+	if time.Since(time.Unix(0, last)) < time.Duration(b.cfg.StallTimeoutMS)*time.Millisecond {
+		return
+	}
+	if b.sentSinceMark.Load() < uint64(b.cfg.StallBytes) {
+		return
+	}
+	if !b.rotating.CompareAndSwap(false, true) {
+		return
+	}
+	defer b.rotating.Store(false)
+
+	if b.cfg.PortHopping {
+		var rnd [2]byte
+		_, _ = rand.Read(rnd[:])
+		port := b.cfg.Epoch.BasePort
+		if b.cfg.Epoch.PortSpan > 0 {
+			port += binary.BigEndian.Uint16(rnd[:]) % b.cfg.Epoch.PortSpan
+		}
+		b.portOverride.Store(uint32(port) + 1)
+	}
+	if b.cfg.SourcePortHopping {
+		b.rotateSourcePort()
+	}
+	b.recvMark.Store(time.Now().UnixNano())
+	b.sentSinceMark.Store(0)
 }
 
 // seal wraps a WireGuard payload into an outer mimic header, an encrypted
