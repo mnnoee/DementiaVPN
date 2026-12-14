@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"os"
 	"sort"
 	"time"
@@ -44,6 +45,14 @@ type FileConfig struct {
 	ChaosTraffic            bool                   `json:"chaos_traffic"`
 	ActiveProfile           string                 `json:"active_profile"`
 	Profiles                map[string]FileProfile `json:"profiles"`
+	Ephemeral               struct {
+		Enabled        bool   `json:"enabled"`
+		Role           string `json:"role"`
+		ControlAddr    string `json:"control_addr"`
+		PoolCIDR       string `json:"pool_cidr"`
+		IdleTimeoutSec int    `json:"idle_timeout_sec"`
+		MaxTTLSec      int    `json:"max_ttl_sec"`
+	} `json:"ephemeral"`
 }
 
 // BindConfigFromFile parses a Dementia JSON config file and returns the
@@ -84,6 +93,25 @@ func BindConfigFromFile(path string) ([]byte, BindConfig, error) {
 	}
 	if len(fc.Profiles) > 0 {
 		applyProfiles(&cfg, fc.Profiles, fc.ActiveProfile, fc.ChaosTraffic)
+	}
+	cfg.Ephemeral = EphemeralSettings{
+		Enabled:     fc.Ephemeral.Enabled,
+		Role:        fc.Ephemeral.Role,
+		IdleTimeout: time.Duration(fc.Ephemeral.IdleTimeoutSec) * time.Second,
+		MaxTTL:      time.Duration(fc.Ephemeral.MaxTTLSec) * time.Second,
+	}
+	if cfg.Ephemeral.Role == "" {
+		cfg.Ephemeral.Role = "server"
+	}
+	if fc.Ephemeral.ControlAddr != "" {
+		if ap, err := netip.ParseAddrPort(fc.Ephemeral.ControlAddr); err == nil {
+			cfg.Ephemeral.ControlAddr = ap
+		}
+	}
+	if fc.Ephemeral.PoolCIDR != "" {
+		if p, err := netip.ParsePrefix(fc.Ephemeral.PoolCIDR); err == nil {
+			cfg.Ephemeral.Pool = p
+		}
 	}
 	return secret, cfg, nil
 }
