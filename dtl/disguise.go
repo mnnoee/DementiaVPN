@@ -55,6 +55,40 @@ type sessionInitCapper interface {
 	MaxSessionInitSize() int
 }
 
+// packetSizeLimiter reports the largest outer packet a disguise can carry
+// without looking absurd (for example UDP DNS with EDNS0 tops out at 1232
+// bytes). Disguises without a limit accept MaxUDPPayload.
+type packetSizeLimiter interface {
+	MaxPacketSize() int
+}
+
+// maxDisguisePacket returns the outer size limit of d.
+func maxDisguisePacket(d Disguise) int {
+	if l, ok := d.(packetSizeLimiter); ok {
+		if m := l.MaxPacketSize(); m > 0 {
+			return m
+		}
+	}
+	return MaxUDPPayload
+}
+
+// filterDisguisesBySize drops disguises that cannot carry packets up to
+// maxPacket. Sending a 1400-byte payload inside a DNS query or NTP packet
+// produced nDPI 6.1 risk flags ("Non-Printable/Invalid Chars Detected",
+// "Malformed Packet") and is unrealistic to any observer.
+func filterDisguisesBySize(disguises []Disguise, maxPacket int) []Disguise {
+	out := make([]Disguise, 0, len(disguises))
+	for _, d := range disguises {
+		if maxDisguisePacket(d) >= maxPacket {
+			out = append(out, d)
+		}
+	}
+	if len(out) == 0 {
+		return disguises
+	}
+	return out
+}
+
 // Region is a byte range of a template that may be replaced with random data.
 type Region struct {
 	Offset int
@@ -345,6 +379,7 @@ func (dnsDisguise) Name() string                       { return "dns" }
 func (dnsDisguise) DefaultPortRange() (uint16, uint16) { return 53, 53 }
 func (dnsDisguise) PortMode() PortMode                 { return PortModeCanonical }
 func (dnsDisguise) HeaderLen(bool) int                 { return dnsOuterLen }
+func (dnsDisguise) MaxPacketSize() int                 { return 1232 } // EDNS0 UDP payload
 func (dnsDisguise) MinSessionInitSize() int            { return dnsOuterLen + HeaderSize }
 
 func (dnsDisguise) BuildSessionInit(r io.Reader, total int) ([]byte, error) {
@@ -367,7 +402,7 @@ func dnsQuery(r io.Reader, total int) ([]byte, error) {
 	binary.BigEndian.PutUint16(h[4:6], 1)      // QDCOUNT
 	binary.BigEndian.PutUint16(h[10:12], 1)    // ARCOUNT (OPT)
 	h[12] = dnsLabelLen
-	if err := readRandom(r, h[13:13+dnsLabelLen]); err != nil {
+	if err := readAlphaNum(r, h[13:13+dnsLabelLen]); err != nil {
 		return nil, err
 	}
 	h[13+dnsLabelLen] = 0 // root label
@@ -441,9 +476,16 @@ type templateDisguise struct {
 	portHi      uint16
 	portMode    PortMode
 	minInitSize int
+	maxPacket   int
 }
 
 func (d *templateDisguise) Name() string { return d.name }
+func (d *templateDisguise) MaxPacketSize() int {
+	if d.maxPacket > 0 {
+		return d.maxPacket
+	}
+	return MaxUDPPayload
+}
 func (d *templateDisguise) PortMode() PortMode {
 	return d.portMode
 }

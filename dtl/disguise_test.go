@@ -143,3 +143,59 @@ func TestTemplateLengthField(t *testing.T) {
 		t.Fatal("radius header rejected")
 	}
 }
+
+// TestDNSQNamePrintable: the DNS QNAME label must be a valid hostname label.
+// Random bytes made nDPI 6.1 flag "Non-Printable/Invalid Chars Detected" and
+// "Malformed Packet" on every DNS-disguised flow.
+func TestDNSQNamePrintable(t *testing.T) {
+	d := dnsDisguise{}
+	h, err := d.WrapData(bytes.NewReader(fixedBytes(512, 0xaa)), dnsOuterLen+HeaderSize+64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if int(h[12]) != dnsLabelLen {
+		t.Fatalf("label length = %d, want %d", h[12], dnsLabelLen)
+	}
+	for i := 13; i < 13+dnsLabelLen; i++ {
+		c := h[i]
+		if !(c >= 'a' && c <= 'z' || c >= '0' && c <= '9') {
+			t.Fatalf("QNAME byte %d = %#x is not alphanumeric", i, c)
+		}
+	}
+	if h[13+dnsLabelLen] != 0 {
+		t.Fatalf("QNAME not terminated: %#x", h[13+dnsLabelLen])
+	}
+}
+
+func TestFilterDisguisesBySize(t *testing.T) {
+	pool := []Disguise{dnsDisguise{}, ntpDisguise(), coapDisguise(), stunDisguise{}}
+	got := filterDisguisesBySize(pool, MaxUDPPayload)
+	if len(got) != 1 || got[0].Name() != "stun" {
+		names := make([]string, len(got))
+		for i, d := range got {
+			names[i] = d.Name()
+		}
+		t.Fatalf("at %d bytes kept %v, want [stun]", MaxUDPPayload, names)
+	}
+	got = filterDisguisesBySize(pool, 1000)
+	if len(got) != 3 {
+		t.Fatalf("at 1000 bytes kept %d, want dns+coap+stun", len(got))
+	}
+	// A pool where nothing fits falls back to the original list.
+	if got := filterDisguisesBySize([]Disguise{ntpDisguise()}, 1472); len(got) != 1 {
+		t.Fatalf("fallback pool = %d disguises, want 1", len(got))
+	}
+}
+
+func TestStrictPoolSkipsSmallDisguises(t *testing.T) {
+	b := NewBind(testSecret(), BindConfig{})
+	defer b.Close()
+	for _, d := range b.disguises {
+		if d.Name() == "dns" || d.Name() == "ntp" {
+			t.Fatalf("strict data plane kept %s at full packet size", d.Name())
+		}
+	}
+	if len(b.disguises) != 2 {
+		t.Fatalf("strict data plane has %d disguises, want quic+stun", len(b.disguises))
+	}
+}

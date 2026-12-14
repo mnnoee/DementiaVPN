@@ -87,6 +87,7 @@ func ntpDisguise() *templateDisguise {
 		portLo:     123,
 		portHi:     123,
 		portMode:   PortModeCanonical,
+		maxPacket:  68,
 	}
 }
 
@@ -140,6 +141,7 @@ func coapDisguise() *templateDisguise {
 		portLo:     5683,
 		portHi:     5683,
 		portMode:   PortModeCanonical,
+		maxPacket:  1152,
 	}
 }
 

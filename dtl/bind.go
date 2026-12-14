@@ -173,6 +173,9 @@ var _ conn.Bind = (*Bind)(nil)
 
 // NewBind creates a DementiaBind. It does not open a socket until Open.
 func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
+	if cfg.MaxPacketSize <= 0 || cfg.MaxPacketSize > MaxUDPPayload {
+		cfg.MaxPacketSize = MaxUDPPayload
+	}
 	disguises := cfg.Disguises
 	if len(disguises) == 0 {
 		disguises = PoolByName(cfg.ProtocolPool)
@@ -180,6 +183,9 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 	if len(disguises) == 0 {
 		disguises = PoolByName("strict")
 	}
+	// Drop disguises that cannot carry packets of the configured size:
+	// a 1400-byte DNS query or NTP packet is a DPI red flag.
+	disguises = filterDisguisesBySize(disguises, cfg.MaxPacketSize)
 	engine := NewEpochEngine(masterSecret, cfg.Epoch)
 	newUDP := func() *UDPCarrier {
 		udp := NewUDPCarrier(cfg.SourcePortHopping)
@@ -238,9 +244,6 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 	sortProfilesBySize(cfg.VolumeProfiles)
 	if cfg.Epoch.ProfileCount == 0 {
 		cfg.Epoch.ProfileCount = len(disguises)
-	}
-	if cfg.MaxPacketSize <= 0 || cfg.MaxPacketSize > MaxUDPPayload {
-		cfg.MaxPacketSize = MaxUDPPayload
 	}
 	if cfg.ProbeRate <= 0 {
 		cfg.ProbeRate = 10
