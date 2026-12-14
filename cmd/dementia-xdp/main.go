@@ -13,6 +13,8 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"strconv"
+	"strings"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
@@ -22,9 +24,32 @@ import (
 var object []byte
 
 type config struct {
-	Start  uint32
-	End    uint32
-	Target uint32
+	Start     uint32
+	End       uint32
+	Target    uint32
+	Canonical [8]uint32
+}
+
+func parseCanonical(spec string) ([8]uint32, error) {
+	var ports [8]uint32
+	if spec == "" {
+		return ports, nil
+	}
+	for i, part := range strings.Split(spec, ",") {
+		if i >= len(ports) {
+			return ports, fmt.Errorf("at most %d canonical ports", len(ports))
+		}
+		part = strings.TrimSpace(part)
+		if part == "" {
+			continue
+		}
+		v, err := strconv.ParseUint(part, 10, 16)
+		if err != nil || v == 0 {
+			return ports, fmt.Errorf("invalid port %q", part)
+		}
+		ports[i] = uint32(v)
+	}
+	return ports, nil
 }
 
 func main() {
@@ -32,6 +57,7 @@ func main() {
 	start := flag.Uint("start", 20000, "first port of the hopping pool")
 	end := flag.Uint("end", 22000, "one past the last port of the hopping pool")
 	target := flag.Uint("target", 51820, "local daemon UDP port")
+	canonical := flag.String("canonical", "53,123,161,443,5060,5683", "comma-separated canonical UDP ports to redirect")
 	flag.Parse()
 	if *iface == "" {
 		fmt.Fprintln(os.Stderr, "dementia-xdp: -iface is required")
@@ -39,6 +65,11 @@ func main() {
 	}
 	if *start >= *end || *end > 65535 || *target == 0 || *target > 65535 {
 		fmt.Fprintln(os.Stderr, "dementia-xdp: invalid port configuration")
+		os.Exit(1)
+	}
+	ports, err := parseCanonical(*canonical)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "dementia-xdp: canonical ports: %v\n", err)
 		os.Exit(1)
 	}
 	ifi, err := net.InterfaceByName(*iface)
@@ -60,7 +91,7 @@ func main() {
 	defer coll.Close()
 
 	key := uint32(0)
-	value := config{Start: uint32(*start), End: uint32(*end), Target: uint32(*target)}
+	value := config{Start: uint32(*start), End: uint32(*end), Target: uint32(*target), Canonical: ports}
 	if err := coll.Maps["cfg"].Update(&key, &value, ebpf.UpdateAny); err != nil {
 		fmt.Fprintf(os.Stderr, "dementia-xdp: update cfg: %v\n", err)
 		os.Exit(1)
@@ -96,6 +127,6 @@ func main() {
 	}
 	defer tcLink.Close()
 
-	fmt.Printf("dementia-xdp: attached xdp+tc to %s, pool %d-%d -> %d\n", *iface, *start, *end, *target)
+	fmt.Printf("dementia-xdp: attached xdp+tc to %s, pool %d-%d -> %d (canonical %v)\n", *iface, *start, *end, *target, ports)
 	select {}
 }

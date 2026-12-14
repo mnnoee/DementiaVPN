@@ -96,6 +96,8 @@ struct cfg_t {
 	__u32 start;
 	__u32 end;
 	__u32 target;
+	// Zero-terminated list of canonical ports redirected as well.
+	__u32 canonical[8];
 };
 
 struct {
@@ -161,7 +163,19 @@ int xdp_dementia_redirect(struct xdp_md *ctx) {
 		return XDP_PASS;
 
 	__u16 dport = bswap16(udp->dest);
-	if (dport < conf->start || dport >= conf->end)
+	int match = dport >= conf->start && dport < conf->end;
+	if (!match) {
+		for (int i = 0; i < 8; i++) {
+			__u32 p = conf->canonical[i];
+			if (p == 0)
+				break;
+			if (dport == p) {
+				match = 1;
+				break;
+			}
+		}
+	}
+	if (!match)
 		return XDP_PASS;
 
 	struct tuple_key key = {};
