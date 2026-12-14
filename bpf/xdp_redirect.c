@@ -22,6 +22,7 @@ typedef unsigned long long __u64;
 typedef long __s64;
 
 #define XDP_PASS 2
+#define XDP_DROP 1
 #define TC_ACT_OK 0
 #define BPF_MAP_TYPE_ARRAY 2
 #define BPF_MAP_TYPE_LRU_HASH 9
@@ -98,7 +99,22 @@ struct cfg_t {
 	__u32 target;
 	// Zero-terminated list of canonical ports redirected as well.
 	__u32 canonical[8];
+	// Per-source packet budget; rate_pps == 0 disables it.
+	__u32 rate_pps;
+	__u32 rate_burst;
 };
+
+struct rate_state {
+	__u64 tokens;
+	__u64 last_ns;
+};
+
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 16384);
+	__type(key, __u32);
+	__type(value, struct rate_state);
+} rate_limit SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_ARRAY);
@@ -116,6 +132,33 @@ struct {
 
 static void *(*bpf_map_lookup_elem)(void *map, const void *key) = (void *)1;
 static long (*bpf_map_update_elem)(void *map, const void *key, const void *value, __u64 flags) = (void *)2;
+static __u64 (*bpf_ktime_get_ns)(void) = (void *)5;
+
+// Per-source token bucket. Returns 1 when the source is over budget.
+static int rate_exceeded(__u32 saddr, struct cfg_t *conf) {
+	if (conf->rate_pps == 0)
+		return 0;
+	struct rate_state *st = bpf_map_lookup_elem(&rate_limit, &saddr);
+	__u64 now = bpf_ktime_get_ns();
+	if (!st) {
+		struct rate_state init = { conf->rate_burst, now };
+		bpf_map_update_elem(&rate_limit, &saddr, &init, BPF_ANY);
+		return 0;
+	}
+	__u64 elapsed = now - st->last_ns;
+	if (elapsed > 1000000000ULL)
+		elapsed = 1000000000ULL;
+	__u64 tokens = st->tokens + elapsed * (__u64)conf->rate_pps / 1000000000ULL;
+	if (tokens > conf->rate_burst)
+		tokens = conf->rate_burst;
+	st->last_ns = now;
+	if (tokens == 0) {
+		st->tokens = 0;
+		return 1;
+	}
+	st->tokens = tokens - 1;
+	return 0;
+}
 
 static __u16 bswap16(__u16 v) {
 	return (v >> 8) | (v << 8);
@@ -177,6 +220,10 @@ int xdp_dementia_redirect(struct xdp_md *ctx) {
 	}
 	if (!match)
 		return XDP_PASS;
+	// Floods over the whole pool are cut before they reach the single
+	// userspace socket (and the tuple map).
+	if (rate_exceeded(ip->saddr, conf))
+		return XDP_DROP;
 
 	struct tuple_key key = {};
 	key.saddr = ip->saddr;

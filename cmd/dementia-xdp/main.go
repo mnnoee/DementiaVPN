@@ -13,8 +13,10 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"os/signal"
 	"strconv"
 	"strings"
+	"syscall"
 
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
@@ -28,6 +30,8 @@ type config struct {
 	End       uint32
 	Target    uint32
 	Canonical [8]uint32
+	RatePPS   uint32
+	RateBurst uint32
 }
 
 func parseCanonical(spec string) ([8]uint32, error) {
@@ -58,6 +62,8 @@ func main() {
 	end := flag.Uint("end", 22000, "one past the last port of the hopping pool")
 	target := flag.Uint("target", 51820, "local daemon UDP port")
 	canonical := flag.String("canonical", "53,123,161,443,5060,5683", "comma-separated canonical UDP ports to redirect")
+	ratePPS := flag.Uint("rate-pps", 50000, "per-source packet budget in packets/s (0 disables)")
+	rateBurst := flag.Uint("rate-burst", 100000, "per-source token bucket burst")
 	flag.Parse()
 	if *iface == "" {
 		fmt.Fprintln(os.Stderr, "dementia-xdp: -iface is required")
@@ -91,7 +97,10 @@ func main() {
 	defer coll.Close()
 
 	key := uint32(0)
-	value := config{Start: uint32(*start), End: uint32(*end), Target: uint32(*target), Canonical: ports}
+	value := config{
+		Start: uint32(*start), End: uint32(*end), Target: uint32(*target), Canonical: ports,
+		RatePPS: uint32(*ratePPS), RateBurst: uint32(*rateBurst),
+	}
 	if err := coll.Maps["cfg"].Update(&key, &value, ebpf.UpdateAny); err != nil {
 		fmt.Fprintf(os.Stderr, "dementia-xdp: update cfg: %v\n", err)
 		os.Exit(1)
@@ -127,6 +136,10 @@ func main() {
 	}
 	defer tcLink.Close()
 
-	fmt.Printf("dementia-xdp: attached xdp+tc to %s, pool %d-%d -> %d (canonical %v)\n", *iface, *start, *end, *target, ports)
-	select {}
+	fmt.Printf("dementia-xdp: attached xdp+tc to %s, pool %d-%d -> %d (canonical %v, rate %d pps burst %d)\n", *iface, *start, *end, *target, ports, *ratePPS, *rateBurst)
+	// Wait for a signal instead of select{}: an empty select makes the Go
+	// runtime declare a deadlock and exit, detaching the programs.
+	sigs := make(chan os.Signal, 1)
+	signal.Notify(sigs, os.Interrupt, syscall.SIGTERM)
+	<-sigs
 }
