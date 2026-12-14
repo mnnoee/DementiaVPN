@@ -101,7 +101,7 @@ func (b *Bind) chaosInterval(rng *mrand.Rand) time.Duration {
 func (b *Bind) sendDecoy(ep *Endpoint) error {
 	keys := b.cache.currentKeys(b.now())
 	dst := ep.AddrPort
-	if b.cfg.PortHopping && !b.usingTCP() {
+	if b.cfg.PortHopping && !b.routesTCP(dst) {
 		dst = netip.AddrPortFrom(dst.Addr(), b.destinationPort(keys))
 	}
 	pkt, err := b.seal(keys, b.seq.Add(1)-1, FlagDecoy, nil, false)

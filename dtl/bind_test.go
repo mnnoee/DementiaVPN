@@ -618,6 +618,234 @@ func TestAutoSwitchToTCP(t *testing.T) {
 	}
 }
 
+func dualCarrierOf(t *testing.T, b *Bind) *dualCarrier {
+	t.Helper()
+	c, ok := b.getCarrier().(*dualCarrier)
+	if !ok {
+		t.Fatal("bind does not use a dual carrier")
+	}
+	return c
+}
+
+// TestDualListenUDPToTCPFailover is the end-to-end version of the Phase 7
+// exam: the server listens on UDP and TCP at once, the client starts on UDP,
+// UDP dies, the client's FSM moves to the TCP carrier and the exchange keeps
+// going without any server-side action.
+func TestDualListenUDPToTCPFailover(t *testing.T) {
+	srvCfg := testBindConfig()
+	srvCfg.TCPFallback = TCPFallbackConfig{
+		Enabled:       true,
+		SelfSNI:       "vpn.test.lab",
+		ListenAddr:    netip.MustParseAddrPort("127.0.0.1:0"),
+		SendQueueSize: 8,
+	}
+	srv := NewBind(testSecret(), srvCfg)
+	port := openTestBind(t, srv)
+
+	cliCfg := testBindConfig()
+	cliCfg.TCPFallback = TCPFallbackConfig{Enabled: true, SelfSNI: "vpn.test.lab", SendQueueSize: 8}
+	cliCfg.StallTimeoutMS = 100
+	cliCfg.StallBytes = 512
+	cli := NewBind(testSecret(), cliCfg)
+	openTestBind(t, cli)
+
+	serverAddr := &Endpoint{AddrPort: netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port)}
+
+	// UDP phase, both directions.
+	for i := 0; i < 3; i++ {
+		payload := []byte(fmt.Sprintf("udp-payload-%d", i))
+		if err := cli.Send([][]byte{payload}, serverAddr); err != nil {
+			t.Fatalf("udp send: %v", err)
+		}
+		got, cliEp := receivePayloadFrom(t, srv.receive)
+		if !bytes.Equal(got, payload) {
+			t.Fatalf("server got %q over UDP", got)
+		}
+		reply := []byte(fmt.Sprintf("udp-reply-%d", i))
+		if err := srv.Send([][]byte{reply}, cliEp); err != nil {
+			t.Fatalf("udp reply: %v", err)
+		}
+		if got := receivePayload(t, cli.receive); !bytes.Equal(got, reply) {
+			t.Fatalf("client got %q over UDP", got)
+		}
+	}
+
+	// Break UDP on the server only: its socket stops reading. Nothing else
+	// changes on the server; the client must find the TCP path itself.
+	dc := dualCarrierOf(t, srv)
+	dc.udp.mu.Lock()
+	udpSock := dc.udp.udp
+	dc.udp.mu.Unlock()
+	if udpSock == nil {
+		t.Fatal("server UDP socket is not open")
+	}
+	if err := udpSock.Close(); err != nil {
+		t.Fatalf("close server UDP socket: %v", err)
+	}
+
+	// Keep the stall counters moving; the background watchdog performs the
+	// two blind rotations and then the switch.
+	for i := 0; i < 3; i++ {
+		if err := cli.Send([][]byte{bytes.Repeat([]byte{0xA5}, 256)}, serverAddr); err != nil {
+			t.Fatalf("send during UDP blackout: %v", err)
+		}
+	}
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		if _, ok := cli.getCarrier().(*TCPCarrier); ok {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("client did not switch to the TCP carrier")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+
+	// TCP phase: the server was not touched, the exchange continues.
+	payload := bytes.Repeat([]byte{0xC3}, 700)
+	if err := cli.Send([][]byte{payload}, serverAddr); err != nil {
+		t.Fatalf("tcp send: %v", err)
+	}
+	cliTCPEp := receivePayloadEqual(t, srv.receive, payload)
+	reply := bytes.Repeat([]byte{0x5A}, 300)
+	if err := srv.Send([][]byte{reply}, cliTCPEp); err != nil {
+		t.Fatalf("tcp reply: %v", err)
+	}
+	receivePayloadEqual(t, cli.receive, reply)
+}
+
+// receivePayloadEqual skips earlier real payloads (for example packets that
+// raced the carrier switch) until want arrives.
+func receivePayloadEqual(t *testing.T, fn conn.ReceiveFunc, want []byte) conn.Endpoint {
+	t.Helper()
+	deadline := time.Now().Add(15 * time.Second)
+	for {
+		got, ep := receivePayloadFrom(t, fn)
+		if bytes.Equal(got, want) {
+			return ep
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("wanted %d bytes, last payload was %d bytes", len(want), len(got))
+		}
+	}
+}
+
+// TestReceiveSurvivesCarrierSwitch mirrors the device receive loop: it is
+// blocked on the UDP carrier when the FSM swaps to TCP. The same call must
+// resume on the new carrier instead of returning net.ErrClosed.
+func TestReceiveSurvivesCarrierSwitch(t *testing.T) {
+	srvCfg := testBindConfig()
+	srvCfg.TCPFallback = TCPFallbackConfig{
+		Enabled:       true,
+		SelfSNI:       "vpn.test.lab",
+		ListenAddr:    netip.MustParseAddrPort("127.0.0.1:0"),
+		SendQueueSize: 8,
+	}
+	srv := NewBind(testSecret(), srvCfg)
+	port := openTestBind(t, srv)
+
+	cliCfg := testBindConfig()
+	cliCfg.TCPFallback = TCPFallbackConfig{Enabled: true, SelfSNI: "vpn.test.lab", SendQueueSize: 8}
+	cli := NewBind(testSecret(), cliCfg)
+	openTestBind(t, cli)
+
+	serverAddr := &Endpoint{AddrPort: netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port)}
+
+	// Establish a UDP path and an authenticated receive mark.
+	if err := cli.Send([][]byte{[]byte("hello udp")}, serverAddr); err != nil {
+		t.Fatal(err)
+	}
+	_, cliEp := receivePayloadFrom(t, srv.receive)
+	if err := srv.Send([][]byte{[]byte("udp ack")}, cliEp); err != nil {
+		t.Fatal(err)
+	}
+	if got := receivePayload(t, cli.receive); string(got) != "udp ack" {
+		t.Fatalf("client got %q over UDP", got)
+	}
+
+	// The receive loop blocks on UDP, as the device's routine does.
+	type recvResult struct {
+		payload []byte
+		err     error
+	}
+	ch := make(chan recvResult, 1)
+	go func() {
+		buf := make([]byte, 2048)
+		sizes := []int{0}
+		eps := []conn.Endpoint{nil}
+		n, err := cli.receive([][]byte{buf}, sizes, eps)
+		if err != nil {
+			ch <- recvResult{err: err}
+			return
+		}
+		if n == 1 && sizes[0] > 0 {
+			ch <- recvResult{payload: append([]byte(nil), buf[:sizes[0]]...)}
+			return
+		}
+		ch <- recvResult{}
+	}()
+
+	// Force the UDP -> TCP switch while the loop is blocked.
+	cli.rotationsWithoutRx.Store(2)
+	cli.recvMark.Store(time.Now().Add(-time.Minute).UnixNano())
+	cli.sentSinceMark.Store(20000)
+	cli.lastRotate.Store(0)
+	cli.maybeRotate(cli.cache.currentKeys(cli.now()))
+	if _, ok := cli.getCarrier().(*TCPCarrier); !ok {
+		t.Fatal("bind did not switch to the TCP carrier")
+	}
+
+	// Traffic over TCP: the first client packet teaches the server the new
+	// peer endpoint, then the server answers it.
+	if err := cli.Send([][]byte{[]byte("hello tcp")}, serverAddr); err != nil {
+		t.Fatal(err)
+	}
+	_, tcpEp := receivePayloadFrom(t, srv.receive)
+	if err := srv.Send([][]byte{[]byte("tcp ack")}, tcpEp); err != nil {
+		t.Fatal(err)
+	}
+
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			t.Fatalf("receive returned after carrier switch: %v", r.err)
+		}
+		if string(r.payload) != "tcp ack" {
+			t.Fatalf("receive got %q, want tcp ack", r.payload)
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("blocked receive did not resume on the TCP carrier")
+	}
+}
+
+func TestDualCarrierCloseStopsPumps(t *testing.T) {
+	srv := NewBind(testSecret(), BindConfig{
+		Epoch: testEpochConfig(),
+		TCPFallback: TCPFallbackConfig{
+			Enabled:    true,
+			SelfSNI:    "vpn.test.lab",
+			ListenAddr: netip.MustParseAddrPort("127.0.0.1:0"),
+		},
+	})
+	openTestBind(t, srv)
+	dualCarrierOf(t, srv)
+
+	done := make(chan struct{})
+	go func() {
+		_ = srv.Close()
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("Close did not stop the dual-carrier pumps")
+	}
+	// A second Close is a no-op and must not hang either.
+	if err := srv.Close(); err != nil {
+		t.Fatalf("second close: %v", err)
+	}
+}
+
 func TestStallRotationCap(t *testing.T) {
 	cfg := testBindConfig()
 	cfg.PortHopping = true

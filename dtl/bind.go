@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	mrand "math/rand"
+	"net"
 	"net/netip"
 	"sync"
 	"sync/atomic"
@@ -132,6 +133,7 @@ type Bind struct {
 	epochRotations     atomic.Int32
 	rotationEpoch      atomic.Uint64
 	metrics            linkMetrics
+	closed             atomic.Bool
 
 	chaosMu   sync.Mutex
 	chaosDone chan struct{}
@@ -158,9 +160,17 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 		disguises = PoolByName("strict")
 	}
 	engine := NewEpochEngine(masterSecret, cfg.Epoch)
+	newUDP := func() *UDPCarrier {
+		udp := NewUDPCarrier(cfg.SourcePortHopping)
+		if cfg.GracePeriod > 0 {
+			udp.grace = cfg.GracePeriod
+		}
+		return udp
+	}
 	carrier := cfg.Carrier
 	if carrier == nil {
-		if cfg.TCPFallback.Enabled && cfg.TCPFallback.Force {
+		switch {
+		case cfg.TCPFallback.Enabled && cfg.TCPFallback.Force:
 			role := "client"
 			if cfg.TCPFallback.ListenAddr.IsValid() {
 				role = "server"
@@ -173,12 +183,20 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 				SendQueueSize: cfg.TCPFallback.SendQueueSize,
 				Engine:        engine,
 			})
-		} else {
-			udp := NewUDPCarrier(cfg.SourcePortHopping)
-			if cfg.GracePeriod > 0 {
-				udp.grace = cfg.GracePeriod
-			}
-			carrier = udp
+		case cfg.TCPFallback.Enabled && cfg.TCPFallback.ListenAddr.IsValid():
+			// Server in dual-listen mode: UDP stays up while the TLS
+			// listener is available from the start, so a client can
+			// fall back without any action on this side.
+			carrier = newDualCarrier(newUDP(), NewTCPCarrier(TCPCarrierConfig{
+				Role:          "server",
+				SelfSNI:       cfg.TCPFallback.SelfSNI,
+				ListenAddr:    cfg.TCPFallback.ListenAddr,
+				FallbackAddr:  cfg.TCPFallback.FallbackAddr,
+				SendQueueSize: cfg.TCPFallback.SendQueueSize,
+				Engine:        engine,
+			}))
+		default:
+			carrier = newUDP()
 		}
 	}
 	if cfg.Profile == nil {
@@ -311,7 +329,7 @@ func (b *Bind) maybeSwitchToTCP() {
 	if !b.cfg.TCPFallback.Enabled {
 		return
 	}
-	if _, ok := b.getCarrier().(*TCPCarrier); ok {
+	if b.carrierHasTCP() {
 		return
 	}
 	role := "client"
@@ -331,6 +349,7 @@ func (b *Bind) maybeSwitchToTCP() {
 
 // Open binds the carrier on port (zero picks an ephemeral port).
 func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
+	b.closed.Store(false)
 	actual, err := b.getCarrier().Open(port)
 	if err != nil {
 		return nil, 0, err
@@ -349,6 +368,7 @@ func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 
 // Close closes the carrier and stops background goroutines.
 func (b *Bind) Close() error {
+	b.closed.Store(true)
 	b.stopBackground()
 	return b.getCarrier().Close()
 }
@@ -399,7 +419,7 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	b.lastSend.Store(now.UnixNano())
 
 	dst := e.AddrPort
-	if b.cfg.PortHopping && !b.usingTCP() {
+	if b.cfg.PortHopping && !b.routesTCP(dst) {
 		dst = netip.AddrPortFrom(dst.Addr(), b.destinationPort(keys))
 	}
 
@@ -442,8 +462,19 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 // payloads to the device. Invalid packets are consumed with a zero size
 // instead of surfacing an error, so the receive loop keeps running.
 func (b *Bind) receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
-	n, err := b.getCarrier().Receive(bufs, sizes, eps)
-	if err != nil {
+	var n int
+	for {
+		var err error
+		n, err = b.getCarrier().Receive(bufs, sizes, eps)
+		if err == nil {
+			break
+		}
+		// A carrier swap (UDP -> TCP fallback) closes the old transport
+		// under the receive loop. Keep reading from the new one instead of
+		// letting the device's receive routine exit for good.
+		if !b.closed.Load() && errors.Is(err, net.ErrClosed) {
+			continue
+		}
 		return n, err
 	}
 	for i := 0; i < n; i++ {
@@ -463,6 +494,11 @@ func (b *Bind) receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, er
 			b.maybeProbeReply(ep.AddrPort, bufs[i][:sizes[i]])
 			sizes[i] = 0
 			continue
+		}
+		// Remember the transport of the last valid packet from this peer so
+		// replies leave through the same one (dual-listen server).
+		if d, ok := b.getCarrier().(*dualCarrier); ok {
+			d.notePeer(ep.AddrPort, ep.via)
 		}
 		copy(bufs[i], inner)
 		sizes[i] = len(inner)
@@ -522,11 +558,29 @@ func (b *Bind) randomPort() uint16 {
 	return b.cfg.Epoch.BasePort
 }
 
-// usingTCP reports whether the active carrier is the TLS fallback. UDP port
-// hopping does not apply there: the TCP listener has its own port.
-func (b *Bind) usingTCP() bool {
-	_, ok := b.getCarrier().(*TCPCarrier)
-	return ok
+// carrierHasTCP reports whether the active carrier already includes the TLS
+// transport (TCP-only or dual-listen). UDP port hopping must not replace its
+// destination port: the TCP listener has its own port.
+func (b *Bind) carrierHasTCP() bool {
+	switch c := b.getCarrier().(type) {
+	case *TCPCarrier:
+		return true
+	case *dualCarrier:
+		return c.hasTCP()
+	}
+	return false
+}
+
+// routesTCP reports whether the next datagram to addr leaves through the TCP
+// transport: always on a TCP-only carrier, per-peer on a dual-listen one.
+func (b *Bind) routesTCP(addr netip.AddrPort) bool {
+	switch c := b.getCarrier().(type) {
+	case *TCPCarrier:
+		return true
+	case *dualCarrier:
+		return c.usesTCP(addr)
+	}
+	return false
 }
 
 // destinationPort picks the peer port for the current disguise: canonical
@@ -883,9 +937,203 @@ func (b *Bind) allowProbe() bool {
 	return true
 }
 
+// transportKind identifies which carrier delivered a datagram.
+type transportKind uint8
+
+const (
+	transportUDP transportKind = iota
+	transportTCP
+)
+
+// dualInbound is one datagram delivered by a dual-carrier pump.
+type dualInbound struct {
+	payload []byte
+	addr    netip.AddrPort
+	via     transportKind
+}
+
+// peerRoute remembers the transport of the last valid packet from a peer.
+type peerRoute struct {
+	via transportKind
+	at  time.Time
+}
+
+// maxPeerRoutes bounds the per-peer routing table; old entries are pruned
+// first, so source-port hopping cannot grow it without limit.
+const maxPeerRoutes = 4096
+
+// dualCarrier runs a UDP and a TCP carrier at the same time (server in
+// dual-listen mode). Both are read by pump goroutines that feed one receive
+// channel; replies follow the transport of the peer's last valid packet.
+type dualCarrier struct {
+	udp *UDPCarrier
+	tcp *TCPCarrier
+
+	recv      chan dualInbound
+	done      chan struct{}
+	closeOnce sync.Once
+	wg        sync.WaitGroup
+
+	mu    sync.Mutex
+	peers map[netip.AddrPort]peerRoute
+}
+
+var _ Carrier = (*dualCarrier)(nil)
+
+func newDualCarrier(udp *UDPCarrier, tcp *TCPCarrier) *dualCarrier {
+	return &dualCarrier{
+		udp:   udp,
+		tcp:   tcp,
+		recv:  make(chan dualInbound, 1024),
+		done:  make(chan struct{}),
+		peers: make(map[netip.AddrPort]peerRoute),
+	}
+}
+
+// Open starts both transports. The UDP port is authoritative: when the TCP
+// listen address has no port (tests), both share the UDP port number.
+func (d *dualCarrier) Open(port uint16) (uint16, error) {
+	actual, err := d.udp.Open(port)
+	if err != nil {
+		return 0, err
+	}
+	if d.tcp.cfg.ListenAddr.IsValid() && d.tcp.cfg.ListenAddr.Port() == 0 {
+		d.tcp.cfg.ListenAddr = netip.AddrPortFrom(d.tcp.cfg.ListenAddr.Addr(), actual)
+	}
+	if _, err := d.tcp.Open(actual); err != nil {
+		_ = d.udp.Close()
+		return 0, err
+	}
+	d.wg.Add(2)
+	go d.pump(d.udp, transportUDP)
+	go d.pump(d.tcp, transportTCP)
+	return actual, nil
+}
+
+// pump reads one transport until it is closed and forwards datagrams to the
+// shared channel. When the device is not keeping up packets are dropped, as
+// on the individual carriers.
+func (d *dualCarrier) pump(c Carrier, via transportKind) {
+	defer d.wg.Done()
+	buf := make([]byte, 65535)
+	sizes := []int{0}
+	eps := []conn.Endpoint{nil}
+	for {
+		n, err := c.Receive([][]byte{buf}, sizes, eps)
+		if err != nil {
+			return
+		}
+		if n == 0 || sizes[0] == 0 {
+			continue
+		}
+		ep, ok := eps[0].(*Endpoint)
+		if !ok {
+			continue
+		}
+		payload := make([]byte, sizes[0])
+		copy(payload, buf[:sizes[0]])
+		select {
+		case d.recv <- dualInbound{payload: payload, addr: ep.AddrPort, via: via}:
+		case <-d.done:
+			return
+		default: // device is not keeping up: drop
+		}
+	}
+}
+
+func (d *dualCarrier) Close() error {
+	var err error
+	d.closeOnce.Do(func() {
+		close(d.done)
+		if e := d.tcp.Close(); e != nil {
+			err = e
+		}
+		if e := d.udp.Close(); e != nil && err == nil {
+			err = e
+		}
+	})
+	d.wg.Wait()
+	return err
+}
+
+func (d *dualCarrier) SetMark(mark uint32) error {
+	if err := d.udp.SetMark(mark); err != nil {
+		return err
+	}
+	return d.tcp.SetMark(mark)
+}
+
+func (d *dualCarrier) Receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
+	if len(bufs) == 0 {
+		return 0, nil
+	}
+	select {
+	case pkt := <-d.recv:
+		n := copy(bufs[0], pkt.payload)
+		sizes[0] = n
+		eps[0] = &Endpoint{AddrPort: pkt.addr, via: pkt.via}
+		return 1, nil
+	case <-d.done:
+		return 0, net.ErrClosed
+	}
+}
+
+func (d *dualCarrier) SendTo(pkt []byte, addr netip.AddrPort) error {
+	if d.usesTCP(addr) {
+		return d.tcp.SendTo(pkt, addr)
+	}
+	return d.udp.SendTo(pkt, addr)
+}
+
+// notePeer records which transport carried the last valid packet from addr.
+func (d *dualCarrier) notePeer(addr netip.AddrPort, via transportKind) {
+	now := time.Now()
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	d.peers[addr] = peerRoute{via: via, at: now}
+	if len(d.peers) <= maxPeerRoutes {
+		return
+	}
+	for a, r := range d.peers {
+		if now.Sub(r.at) > 10*time.Minute {
+			delete(d.peers, a)
+		}
+	}
+	for a := range d.peers {
+		if len(d.peers) <= maxPeerRoutes {
+			break
+		}
+		delete(d.peers, a)
+	}
+}
+
+func (d *dualCarrier) usesTCP(addr netip.AddrPort) bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	r, ok := d.peers[addr]
+	return ok && r.via == transportTCP
+}
+
+func (d *dualCarrier) hasTCP() bool { return true }
+
+// Rotation applies to the UDP side: the TCP listener keeps accepted sessions
+// and the TLS port is fixed by configuration.
+func (d *dualCarrier) Rotate() error   { return d.udp.Rotate() }
+func (d *dualCarrier) Prepare() error  { return d.udp.Prepare() }
+func (d *dualCarrier) Activate() error { return d.udp.Activate() }
+
+func (d *dualCarrier) BatchSize() int {
+	if n := d.tcp.BatchSize(); n > d.udp.BatchSize() {
+		return n
+	}
+	return d.udp.BatchSize()
+}
+
 // Endpoint is a UDP endpoint with the source cache required by conn.Endpoint.
 type Endpoint struct {
 	netip.AddrPort
+	// via is set by the dual carrier; zero means UDP.
+	via transportKind
 }
 
 var _ conn.Endpoint = (*Endpoint)(nil)
