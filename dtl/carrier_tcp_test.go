@@ -1,6 +1,7 @@
 package dtl
 
 import (
+	"bytes"
 	"fmt"
 	"net"
 	"net/netip"
@@ -166,5 +167,40 @@ func TestEnqueueDropHead(t *testing.T) {
 	}
 	if got := string(<-q); got != "c" {
 		t.Fatalf("newest packet missing: %q", got)
+	}
+}
+
+func TestBindTCPDelivery(t *testing.T) {
+	srvCfg := testBindConfig()
+	srvCfg.TCPFallback = TCPFallbackConfig{
+		Enabled: true, Force: true, SelfSNI: "vpn.test.lab",
+		ListenAddr: netip.MustParseAddrPort("127.0.0.1:0"), SendQueueSize: 8,
+	}
+	srv := NewBind(testSecret(), srvCfg)
+	port := openTestBind(t, srv)
+
+	cliCfg := testBindConfig()
+	cliCfg.TCPFallback = TCPFallbackConfig{
+		Enabled: true, Force: true, SelfSNI: "vpn.test.lab", SendQueueSize: 8,
+	}
+	cli := NewBind(testSecret(), cliCfg)
+	openTestBind(t, cli)
+
+	serverAddr := &Endpoint{AddrPort: netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port)}
+	payload := []byte("delivery c2s")
+	if err := cli.Send([][]byte{payload}, serverAddr); err != nil {
+		t.Fatal(err)
+	}
+	got, clientAddr := receivePayloadFrom(t, srv.receive)
+	if !bytes.Equal(got, payload) {
+		t.Fatalf("server got %q", got)
+	}
+
+	reply := []byte("delivery s2c")
+	if err := srv.Send([][]byte{reply}, clientAddr); err != nil {
+		t.Fatal(err)
+	}
+	if got := receivePayload(t, cli.receive); !bytes.Equal(got, reply) {
+		t.Fatalf("client got %q", got)
 	}
 }

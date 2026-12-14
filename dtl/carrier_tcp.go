@@ -19,6 +19,7 @@ import (
 	"net"
 	"net/netip"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	utls "github.com/refraction-networking/utls"
@@ -48,6 +49,12 @@ type TCPCarrierConfig struct {
 	// Engine derives the per-epoch ClientHello authentication token.
 	Engine *EpochEngine
 }
+
+// Diagnostic counters for tests and troubleshooting.
+var (
+	tcpFramesWritten atomic.Uint64
+	tcpFramesRead    atomic.Uint64
+)
 
 type tcpInbound struct {
 	payload []byte
@@ -531,6 +538,9 @@ func writeDTLFrame(w io.Writer, payload []byte) error {
 	binary.BigEndian.PutUint16(buf, uint16(len(payload)))
 	copy(buf[2:], payload)
 	_, err := w.Write(buf)
+	if err == nil {
+		tcpFramesWritten.Add(1)
+	}
 	return err
 }
 
@@ -547,6 +557,7 @@ func readDTLFrame(r *bufio.Reader) ([]byte, error) {
 	if _, err := io.ReadFull(r, payload); err != nil {
 		return nil, err
 	}
+	tcpFramesRead.Add(1)
 	return payload, nil
 }
 
@@ -593,6 +604,11 @@ func (c *TCPCarrier) SetMark(mark uint32) error {
 // Rotate closes current sessions; the next Send redials with a fresh SNI/epoch token.
 func (c *TCPCarrier) Rotate() error {
 	c.mu.Lock()
+	if c.cfg.Role != "client" {
+		// Accepted sessions are owned by the remote side; never rotate them.
+		c.mu.Unlock()
+		return nil
+	}
 	peers := make([]*tcpPeer, 0, len(c.peers))
 	for _, p := range c.peers {
 		peers = append(peers, p)
