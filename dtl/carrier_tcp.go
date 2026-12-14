@@ -12,7 +12,6 @@ import (
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/binary"
-	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -21,6 +20,8 @@ import (
 	"net/netip"
 	"sync"
 	"time"
+
+	utls "github.com/refraction-networking/utls"
 
 	"dementia/conn"
 )
@@ -75,7 +76,6 @@ func (p *tcpPeer) close() {
 type TCPCarrier struct {
 	cfg       TCPCarrierConfig
 	tlsServer *tls.Config
-	tlsClient *tls.Config
 
 	mu     sync.Mutex
 	ln     net.Listener
@@ -107,13 +107,6 @@ func NewTCPCarrier(cfg TCPCarrierConfig) *TCPCarrier {
 		done:   make(chan struct{}),
 		replay: make(map[[32]byte]time.Time),
 	}
-	c.tlsClient = &tls.Config{
-		ServerName:         cfg.SelfSNI,
-		MinVersion:         tls.VersionTLS13,
-		MaxVersion:         tls.VersionTLS13,
-		InsecureSkipVerify: true, // the DTL layer authenticates the peer
-		NextProtos:         []string{"h2", c.clientToken()},
-	}
 	if cert, err := selfSignedCert(cfg.SelfSNI); err == nil {
 		c.tlsServer = &tls.Config{
 			Certificates: []tls.Certificate{cert},
@@ -125,32 +118,33 @@ func NewTCPCarrier(cfg TCPCarrierConfig) *TCPCarrier {
 	return c
 }
 
-func (c *TCPCarrier) clientToken() string {
-	if c.cfg.Engine == nil {
-		return "dtl-noauth"
+func epochKey(engine *EpochEngine, now time.Time) [32]byte {
+	if engine == nil {
+		return [32]byte{}
 	}
-	id := c.cfg.Engine.EpochAt(time.Now())
-	return tcpToken(c.cfg.Engine.Keys(id).HeaderKey, c.cfg.SelfSNI)
+	return engine.Keys(engine.EpochAt(now)).HeaderKey
 }
 
-func tcpToken(key [32]byte, sni string) string {
+// sessionMAC authenticates a ClientHello without any visible signature:
+// SessionID = 24 random bytes || HMAC(key, self_sni || client_random || first24)[:8].
+func sessionMAC(key [32]byte, sni string, random [32]byte, prefix []byte) []byte {
 	mac := hmac.New(sha256.New, key[:])
-	mac.Write([]byte("dementia-tcp-v1"))
+	mac.Write([]byte("dementia-tcp-v2"))
 	mac.Write([]byte(sni))
-	return "dtl-" + hex.EncodeToString(mac.Sum(nil)[:6])
+	mac.Write(random[:])
+	mac.Write(prefix)
+	return mac.Sum(nil)[:8]
 }
 
-func (c *TCPCarrier) validToken(now time.Time, alpn []string) bool {
-	if c.cfg.Engine == nil {
+func (c *TCPCarrier) validSession(now time.Time, hello clientHelloInfo) bool {
+	if c.cfg.Engine == nil || len(hello.sessionID) != 32 {
 		return false
 	}
 	w := c.cfg.Engine.Window(c.cfg.Engine.EpochAt(now))
 	for _, id := range w {
-		tok := tcpToken(c.cfg.Engine.Keys(id).HeaderKey, c.cfg.SelfSNI)
-		for _, a := range alpn {
-			if a == tok {
-				return true
-			}
+		key := c.cfg.Engine.Keys(id).HeaderKey
+		if hmac.Equal(sessionMAC(key, c.cfg.SelfSNI, hello.random, hello.sessionID[:24]), hello.sessionID[24:]) {
+			return true
 		}
 	}
 	return false
@@ -224,7 +218,7 @@ func (c *TCPCarrier) handleInbound(conn net.Conn) {
 	_ = conn.SetReadDeadline(time.Time{})
 
 	authenticated := helloOK && hello.sni == c.cfg.SelfSNI &&
-		c.validToken(time.Now(), hello.alpn) && c.freshRandom(hello.random)
+		c.validSession(time.Now(), hello) && c.freshRandom(hello.random)
 	if !authenticated || c.tlsServer == nil {
 		c.spliceFallback(conn, buffered)
 		return
@@ -271,9 +265,10 @@ func (r *replayConn) Read(p []byte) (int, error) {
 }
 
 type clientHelloInfo struct {
-	sni    string
-	alpn   []string
-	random [32]byte
+	sni       string
+	alpn      []string
+	random    [32]byte
+	sessionID []byte
 }
 
 // readClientHello reads the first TLS record and parses it as a ClientHello.
@@ -321,6 +316,7 @@ func parseClientHello(b []byte) (clientHelloInfo, bool) {
 	if len(p) < off+sidLen+2 {
 		return info, false
 	}
+	info.sessionID = append([]byte(nil), p[off:off+sidLen]...)
 	off += sidLen
 	csLen := int(binary.BigEndian.Uint16(p[off:]))
 	off += 2
@@ -452,17 +448,41 @@ func (c *TCPCarrier) dialLocked(addr netip.AddrPort) (*tcpPeer, error) {
 		_ = tc.SetReadBuffer(128 * 1024)
 		_ = tc.SetWriteBuffer(128 * 1024)
 	}
-	tlsConn := tls.Client(raw, c.tlsClient)
+	uconn := utls.UClient(raw, &utls.Config{
+		ServerName:         c.cfg.SelfSNI,
+		MinVersion:         tls.VersionTLS13,
+		MaxVersion:         tls.VersionTLS13,
+		InsecureSkipVerify: true,
+		NextProtos:         []string{"h2", "http/1.1"},
+	}, utls.HelloChrome_Auto)
+	if err := uconn.BuildHandshakeState(); err != nil {
+		raw.Close()
+		return nil, err
+	}
+	hello := uconn.HandshakeState.Hello
+	sid := make([]byte, 32)
+	if _, err := rand.Read(sid[:24]); err != nil {
+		raw.Close()
+		return nil, err
+	}
+	var clientRandom [32]byte
+	copy(clientRandom[:], hello.Random)
+	copy(sid[24:], sessionMAC(epochKey(c.cfg.Engine, time.Now()), c.cfg.SelfSNI, clientRandom, sid[:24]))
+	hello.SessionId = sid
+	if err := uconn.MarshalClientHello(); err != nil {
+		raw.Close()
+		return nil, err
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	if err := tlsConn.HandshakeContext(ctx); err != nil {
+	if err := uconn.HandshakeContext(ctx); err != nil {
 		raw.Close()
 		return nil, err
 	}
 	peer := &tcpPeer{
 		carrier: c,
 		addr:    addr,
-		conn:    tlsConn,
+		conn:    uconn,
 		queue:   make(chan []byte, c.cfg.SendQueueSize),
 		done:    make(chan struct{}),
 	}
