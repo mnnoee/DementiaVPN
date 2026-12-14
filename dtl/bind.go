@@ -57,6 +57,8 @@ type BindConfig struct {
 	// MaxRotationsPerEpoch bounds emergency rotations per epoch so one-way
 	// flows do not degenerate into 2-packet flows. Default 8.
 	MaxRotationsPerEpoch int
+	// VRTC configures in-band virtual clock synchronization.
+	VRTC VRTCConfig
 	// Ports is the destination port set used by hopping. When nil it is
 	// derived from Epoch.BasePort/PortSpan.
 	Ports *PortSpec
@@ -78,13 +80,17 @@ type BindConfig struct {
 // Bind implements conn.Bind: it wraps WireGuard datagrams into DTL packets and
 // unwraps them on receive. Socket handling is delegated to a Carrier.
 type Bind struct {
-	engine    *EpochEngine
-	cache     *keyCache
-	cfg       BindConfig
-	disguises []Disguise
-	carrier   Carrier
-	ports     *PortSpec
-	planner   *rotationPlanner
+	engine      *EpochEngine
+	cache       *keyCache
+	clock       *VirtualClock
+	syncCtl     *SyncController
+	nextSyncAt  atomic.Int64
+	syncSamples atomic.Int32
+	cfg         BindConfig
+	disguises   []Disguise
+	carrier     Carrier
+	ports       *PortSpec
+	planner     *rotationPlanner
 
 	portCounter atomic.Uint64
 
@@ -197,14 +203,29 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 		}
 	}
 	engine := NewEpochEngine(masterSecret, cfg.Epoch)
+	if cfg.VRTC.SyncIntervalMin <= 0 {
+		cfg.VRTC.SyncIntervalMin = 4 * time.Minute
+	}
+	if cfg.VRTC.SyncIntervalMax < cfg.VRTC.SyncIntervalMin {
+		cfg.VRTC.SyncIntervalMax = 12 * time.Minute
+	}
+	if cfg.VRTC.RTTWindowSize <= 0 {
+		cfg.VRTC.RTTWindowSize = 8
+	}
+	if cfg.VRTC.MaxSlewStep <= 0 {
+		cfg.VRTC.MaxSlewStep = 50 * time.Millisecond
+	}
 	b := &Bind{
 		engine:    engine,
 		cache:     newKeyCache(engine),
+		clock:     NewVirtualClock(),
 		cfg:       cfg,
 		disguises: disguises,
 		carrier:   carrier,
 		replay:    make(map[replayKey]*replay.Filter),
 	}
+	b.syncCtl = NewSyncController(b.clock, cfg.VRTC.RTTWindowSize, cfg.VRTC.MaxSlewStep)
+	b.nextSyncAt.Store(b.clock.Now().Add(time.Second).UnixNano())
 	if cfg.Ports == nil {
 		lo := cfg.Epoch.BasePort
 		hi := lo
@@ -236,6 +257,9 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 	return b
 }
 
+// now returns the virtual clock time: monotonic, immune to OS clock jumps.
+func (b *Bind) now() time.Time { return b.clock.Now() }
+
 // Open binds the carrier on port (zero picks an ephemeral port).
 func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	actual, err := b.carrier.Open(port)
@@ -243,10 +267,12 @@ func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 		return nil, 0, err
 	}
 	if n := uint32(len(b.disguises)); n > 0 {
-		b.activeDisguise.Store(uint32(b.cache.currentKeys(time.Now()).MimicProfileID) % n)
+		b.activeDisguise.Store(uint32(b.cache.currentKeys(b.now()).MimicProfileID) % n)
 	}
 	b.initPending.Store(true)
 	b.hasEpoch.Store(false)
+	b.nextSyncAt.Store(b.clock.Now().Add(time.Second).UnixNano())
+	b.syncSamples.Store(0)
 	b.startBackground()
 	return []conn.ReceiveFunc{b.receive}, actual, nil
 }
@@ -280,7 +306,7 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	if !ok {
 		return conn.ErrWrongEndpointType
 	}
-	now := time.Now()
+	now := b.now()
 	keys := b.cache.currentKeys(now)
 
 	if b.noteEpoch(keys.EpochID) {
@@ -504,13 +530,13 @@ func (b *Bind) degradeNow() {
 	if now-b.lastRotate.Load() < int64(time.Duration(b.cfg.StallTimeoutMS)*time.Millisecond) {
 		return
 	}
-	b.rotateAndSwitch(b.cache.currentKeys(time.Now()))
+	b.rotateAndSwitch(b.cache.currentKeys(b.now()))
 }
 
 // maybeBudgetRotate rotates the port pair according to the configured
 // schedule (time, bytes or hybrid).
 func (b *Bind) maybeBudgetRotate(keys EpochKeys) {
-	now := time.Now()
+	now := b.now()
 	if !b.planner.due(now, int(b.bytesOnPair.Load())) {
 		return
 	}
@@ -616,7 +642,7 @@ func (b *Bind) openPacket(pkt []byte, addr netip.AddrPort) (inner []byte, epochI
 	if len(pkt) < HeaderSize+1 {
 		return nil, 0, false
 	}
-	window, keys := b.cache.windowKeys(time.Now())
+	window, keys := b.cache.windowKeys(b.now())
 	var tried [3]uint64
 	for i, id := range window {
 		duplicate := false
@@ -644,6 +670,11 @@ func (b *Bind) openPacket(pkt []byte, addr netip.AddrPort) (inner []byte, epochI
 			return nil, 0, false
 		}
 		b.metrics.noteRecv(fields.NonceSeq, time.Now())
+		if fields.Flags == FlagTimeSyncReq || fields.Flags == FlagTimeSyncResp {
+			b.handleTimeSync(addr, fields.Flags, pkt[start:end])
+			// Authenticated and consumed: deliver an empty payload.
+			return pkt[start:start], id, true
+		}
 		return pkt[start:end], id, true
 	}
 	return nil, 0, false
@@ -738,7 +769,7 @@ func (b *Bind) maybeProbeReply(addr netip.AddrPort, pkt []byte) {
 
 // allowProbe implements a token bucket for cover replies.
 func (b *Bind) allowProbe() bool {
-	now := time.Now()
+	now := b.now()
 	b.probeMu.Lock()
 	defer b.probeMu.Unlock()
 	if b.probeLast.IsZero() {

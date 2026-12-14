@@ -36,6 +36,15 @@ interval = "10s"
 [dtl.padding]
 active_profile = "quic"
 profiles_file = "profiles.db.json"
+
+[dtl.vrtc]
+enabled = true
+sync_interval_min = "4m"
+sync_interval_max = "12m"
+rtt_window_size = 8
+max_slew_step = "50ms"
+nts_bootstrap = true
+nts_servers = ["time.cloudflare.com:4460", "nts.netnod.se:4460"]
 `
 	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
@@ -71,6 +80,15 @@ profiles_file = "profiles.db.json"
 	}
 	if len(cfg.PaddingFragments) != 1 {
 		t.Fatalf("unexpected padding fragments: %d", len(cfg.PaddingFragments))
+	}
+	if !cfg.VRTC.Enabled || cfg.VRTC.SyncIntervalMin != 4*time.Minute || cfg.VRTC.SyncIntervalMax != 12*time.Minute {
+		t.Fatalf("unexpected vrtc config: %+v", cfg.VRTC)
+	}
+	if cfg.VRTC.RTTWindowSize != 8 || cfg.VRTC.MaxSlewStep != 50*time.Millisecond || !cfg.VRTC.NTSBootstrap {
+		t.Fatalf("unexpected vrtc config: %+v", cfg.VRTC)
+	}
+	if len(cfg.VRTC.NTSServers) != 2 {
+		t.Fatalf("unexpected nts servers: %v", cfg.VRTC.NTSServers)
 	}
 	if _, err := NewBindFromFile(cfgPath); err != nil {
 		t.Fatalf("NewBindFromFile: %v", err)

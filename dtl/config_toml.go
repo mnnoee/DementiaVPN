@@ -51,6 +51,15 @@ type TomlConfig struct {
 			MaxPacketSize int    `toml:"max_packet_size"`
 			ProfilesFile  string `toml:"profiles_file"`
 		} `toml:"padding"`
+		VRTC struct {
+			Enabled         bool     `toml:"enabled"`
+			SyncIntervalMin string   `toml:"sync_interval_min"`
+			SyncIntervalMax string   `toml:"sync_interval_max"`
+			RTTWindowSize   int      `toml:"rtt_window_size"`
+			MaxSlewStep     string   `toml:"max_slew_step"`
+			NTSBootstrap    bool     `toml:"nts_bootstrap"`
+			NTSServers      []string `toml:"nts_servers"`
+		} `toml:"vrtc"`
 	} `toml:"dtl"`
 }
 
@@ -111,6 +120,23 @@ func BindConfigFromTOML(path string) ([]byte, BindConfig, error) {
 	}
 	cfg.Hopping, err = ParseHoppingSchedule(h.Mode, h.Selection, h.Interval, h.IntervalMin, h.IntervalMax, h.BytesMin, h.BytesMax)
 	if err != nil {
+		return nil, BindConfig{}, err
+	}
+
+	vrtc := tc.DTL.VRTC
+	cfg.VRTC = VRTCConfig{
+		Enabled:       vrtc.Enabled,
+		RTTWindowSize: vrtc.RTTWindowSize,
+		NTSBootstrap:  vrtc.NTSBootstrap,
+		NTSServers:    vrtc.NTSServers,
+	}
+	if cfg.VRTC.SyncIntervalMin, err = parseDurationField("sync_interval_min", vrtc.SyncIntervalMin); err != nil {
+		return nil, BindConfig{}, err
+	}
+	if cfg.VRTC.SyncIntervalMax, err = parseDurationField("sync_interval_max", vrtc.SyncIntervalMax); err != nil {
+		return nil, BindConfig{}, err
+	}
+	if cfg.VRTC.MaxSlewStep, err = parseDurationField("max_slew_step", vrtc.MaxSlewStep); err != nil {
 		return nil, BindConfig{}, err
 	}
 

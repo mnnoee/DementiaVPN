@@ -60,7 +60,7 @@ func (f HeaderFields) Valid() bool {
 		return false
 	}
 	switch f.Flags {
-	case FlagData, FlagDecoy, FlagSwitch:
+	case FlagData, FlagDecoy, FlagSwitch, FlagTimeSyncReq, FlagTimeSyncResp:
 		return true
 	default:
 		return false

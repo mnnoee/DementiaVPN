@@ -56,7 +56,8 @@ func (b *Bind) runBackground(done <-chan struct{}) {
 			}
 			return
 		case <-watchdog.C:
-			b.maybeRotate(b.cache.currentKeys(time.Now()))
+			b.maybeRotate(b.cache.currentKeys(b.now()))
+			b.maybeSendTimeSync()
 		case <-decoyC:
 			if !b.isRecentlyActive(b.chaosInterval(rng)) {
 				if ep := b.lastPeer.Load(); ep != nil {
@@ -98,7 +99,7 @@ func (b *Bind) chaosInterval(rng *mrand.Rand) time.Duration {
 
 // sendDecoy emits one authenticated decoy packet to ep.
 func (b *Bind) sendDecoy(ep *Endpoint) error {
-	keys := b.cache.currentKeys(time.Now())
+	keys := b.cache.currentKeys(b.now())
 	dst := ep.AddrPort
 	if b.cfg.PortHopping {
 		dst = netip.AddrPortFrom(dst.Addr(), b.destinationPort(keys))

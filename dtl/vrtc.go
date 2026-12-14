@@ -3,6 +3,7 @@ package dtl
 import (
 	"encoding/binary"
 	"math"
+	"net/netip"
 	"sync/atomic"
 	"time"
 )
@@ -73,7 +74,16 @@ func (c *VirtualClock) AddDrift(d time.Duration) {
 	c.driftNs.Add(int64(d))
 }
 
-// TimeSample is one NTP-style exchange.
+// VRTCConfig configures the in-band virtual clock synchronization.
+type VRTCConfig struct {
+	Enabled         bool
+	SyncIntervalMin time.Duration
+	SyncIntervalMax time.Duration
+	RTTWindowSize   int
+	MaxSlewStep     time.Duration
+	NTSBootstrap    bool
+	NTSServers      []string
+}
 type TimeSample struct {
 	T1, T2, T3, T4 int64 // UnixNano: client tx, server rx, server tx, client rx
 }
@@ -151,3 +161,65 @@ func (c *SyncController) Add(s TimeSample) time.Duration {
 
 // Applied is the number of corrections so far.
 func (c *SyncController) Applied() int { return c.applied }
+
+// maybeSendTimeSync emits a time-sync request when due. The request rides in
+// an ordinary padded decoy packet; the response is an ordinary padded packet
+// from the server.
+func (b *Bind) maybeSendTimeSync() {
+	if !b.cfg.VRTC.Enabled {
+		return
+	}
+	now := b.clock.NowUnixNano()
+	if now < b.nextSyncAt.Load() {
+		return
+	}
+	ep := b.lastPeer.Load()
+	if ep == nil {
+		return
+	}
+	if err := b.sendControl(ep.AddrPort, FlagTimeSyncReq, EncodeTimeSync(now, 0, 0)); err != nil {
+		return
+	}
+	n := b.syncSamples.Add(1)
+	delay := b.cfg.VRTC.SyncIntervalMin
+	if n > 3 {
+		if span := b.cfg.VRTC.SyncIntervalMax - b.cfg.VRTC.SyncIntervalMin; span > 0 {
+			delay += time.Duration(uint64(now) % uint64(span))
+		}
+	} else {
+		// Three quick samples at session start.
+		delay = 2 * time.Second
+	}
+	b.nextSyncAt.Store(now + int64(delay))
+}
+
+// sendControl seals and sends one control packet through the current slot.
+func (b *Bind) sendControl(addr netip.AddrPort, flags uint8, payload []byte) error {
+	keys := b.cache.currentKeys(b.now())
+	pkt, err := b.seal(keys, b.seq.Add(1)-1, flags, payload, false)
+	if err != nil {
+		return err
+	}
+	return b.carrier.SendTo(pkt, addr)
+}
+
+// handleTimeSync serves a request or consumes a response.
+func (b *Bind) handleTimeSync(addr netip.AddrPort, flags uint8, payload []byte) {
+	t1, t2, t3, ok := DecodeTimeSync(payload)
+	if !ok {
+		return
+	}
+	switch flags {
+	case FlagTimeSyncReq:
+		now := b.clock.NowUnixNano()
+		if t2 == 0 {
+			t2 = now
+		}
+		if t3 == 0 {
+			t3 = now
+		}
+		_ = b.sendControl(addr, FlagTimeSyncResp, EncodeTimeSync(t1, t2, t3))
+	case FlagTimeSyncResp:
+		b.syncCtl.Add(TimeSample{T1: t1, T2: t2, T3: t3, T4: b.clock.NowUnixNano()})
+	}
+}

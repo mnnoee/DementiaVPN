@@ -4,6 +4,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"dementia/conn"
 )
 
 func TestVirtualClockMonotonic(t *testing.T) {
@@ -116,5 +118,43 @@ func TestSyncRejectsBadRTT(t *testing.T) {
 	}
 	if ctl.Applied() != 0 {
 		t.Fatal("bad sample counted")
+	}
+}
+
+func TestTimeSyncExchange(t *testing.T) {
+	vcfg := VRTCConfig{Enabled: true}
+	cfgA := testBindConfig()
+	cfgA.VRTC = vcfg
+	cfgB := testBindConfig()
+	cfgB.VRTC = vcfg
+	a := NewBind(testSecret(), cfgA)
+	b := NewBind(testSecret(), cfgB)
+	openTestBind(t, a)
+	portB := openTestBind(t, b)
+	ep := endpointFor(t, b, portB).(*Endpoint)
+
+	// Keep the exchange deterministic: no init decoy, no rotation.
+	a.initPending.Store(false)
+	a.lastEpoch.Store(a.cache.currentKeys(a.now()).EpochID)
+	a.hasEpoch.Store(true)
+
+	t1 := a.clock.NowUnixNano()
+	if err := a.sendControl(ep.AddrPort, FlagTimeSyncReq, EncodeTimeSync(t1, 0, 0)); err != nil {
+		t.Fatal(err)
+	}
+
+	recv := func(bind *Bind) {
+		buf := make([]byte, 2048)
+		sizes := []int{0}
+		eps := []conn.Endpoint{nil}
+		if _, err := bind.receive([][]byte{buf}, sizes, eps); err != nil {
+			t.Fatal(err)
+		}
+	}
+	recv(b) // request consumed, response sent
+	recv(a) // response consumed, sample applied
+
+	if a.syncCtl.Applied() == 0 {
+		t.Fatal("time-sync sample was not applied")
 	}
 }
