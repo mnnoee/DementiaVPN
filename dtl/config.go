@@ -83,34 +83,42 @@ func BindConfigFromFile(path string) ([]byte, BindConfig, error) {
 		ChaosTraffic:            fc.ChaosTraffic,
 	}
 	if len(fc.Profiles) > 0 {
-		names := make([]string, 0, len(fc.Profiles))
-		for name := range fc.Profiles {
-			names = append(names, name)
-		}
-		sort.Strings(names)
-		name := fc.ActiveProfile
-		entry, ok := fc.Profiles[name]
-		if !ok {
-			name = names[0]
-			entry = fc.Profiles[name]
-		}
-		cfg.Profile = trafficProfileFrom(name, entry.SizeQuantiles)
-		for _, hx := range entry.ConfabulationPrefixes {
-			raw, err := hex.DecodeString(hx)
-			if err == nil && len(raw) > 0 {
-				cfg.PaddingFragments = append(cfg.PaddingFragments, raw)
-			}
-		}
-		if fc.ChaosTraffic {
-			if v := entry.IATQuantiles["p10"]; v > 0 {
-				cfg.ChaosMinMS = int(v)
-			}
-			if v := entry.IATQuantiles["p90"]; v > 0 {
-				cfg.ChaosMaxMS = int(v)
-			}
-		}
+		applyProfiles(&cfg, fc.Profiles, fc.ActiveProfile, fc.ChaosTraffic)
 	}
 	return secret, cfg, nil
+}
+
+// applyProfiles merges a profile database entry into the bind config.
+func applyProfiles(cfg *BindConfig, profiles map[string]FileProfile, active string, chaos bool) {
+	if len(profiles) == 0 {
+		return
+	}
+	names := make([]string, 0, len(profiles))
+	for name := range profiles {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	name := active
+	entry, ok := profiles[name]
+	if !ok {
+		name = names[0]
+		entry = profiles[name]
+	}
+	cfg.Profile = trafficProfileFrom(name, entry.SizeQuantiles)
+	for _, hx := range entry.ConfabulationPrefixes {
+		raw, err := hex.DecodeString(hx)
+		if err == nil && len(raw) > 0 {
+			cfg.PaddingFragments = append(cfg.PaddingFragments, raw)
+		}
+	}
+	if chaos {
+		if v := entry.IATQuantiles["p10"]; v > 0 {
+			cfg.ChaosMinMS = int(v)
+		}
+		if v := entry.IATQuantiles["p90"]; v > 0 {
+			cfg.ChaosMaxMS = int(v)
+		}
+	}
 }
 
 // trafficProfileFrom converts a quantile map from the profile database into
@@ -140,9 +148,9 @@ func trafficProfileFrom(name string, quantiles map[string]float64) *TrafficProfi
 	}
 }
 
-// NewBindFromFile builds a Bind from a Dementia JSON config file.
+// NewBindFromFile builds a Bind from a TOML (or legacy JSON) config file.
 func NewBindFromFile(path string) (*Bind, error) {
-	secret, cfg, err := BindConfigFromFile(path)
+	secret, cfg, err := LoadBindConfig(path)
 	if err != nil {
 		return nil, err
 	}

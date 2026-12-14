@@ -57,6 +57,8 @@ func newHopper(first *net.UDPConn) *hopper {
 // enabled it keeps a small set of sockets and rotates the sending one.
 type UDPCarrier struct {
 	sourcePortHopping bool
+	// grace is how long rotated-out sockets stay readable.
+	grace time.Duration
 
 	mu      sync.Mutex
 	udp     *net.UDPConn
@@ -96,6 +98,9 @@ func (c *UDPCarrier) Open(port uint16) (uint16, error) {
 	}
 	if c.sourcePortHopping {
 		h := newHopper(udp)
+		if c.grace > 0 {
+			h.grace = c.grace
+		}
 		c.hopper = h
 		c.startReader(udp, h)
 	} else {

@@ -1,0 +1,108 @@
+package dtl
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestBindConfigFromTOML(t *testing.T) {
+	dir := t.TempDir()
+	profiles := `{"profiles": {"quic": {
+		"size_quantiles": {"p50": 540, "p90": 1320},
+		"iat_ms_quantiles": {"p10": 2, "p90": 80},
+		"confabulation_prefixes_hex": ["c30000000108"]
+	}}}`
+	if err := os.WriteFile(filepath.Join(dir, "profiles.db.json"), []byte(profiles), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(dir, "client.toml")
+	content := `
+[master]
+secret_hex = "00112233445566778899aabbccddeeff"
+
+[dtl]
+protocol_pool = "strict"
+source_port_hopping = true
+grace_period_ms = 1500
+
+[dtl.hopping]
+ports = "20443,20444,10000-10010"
+mode = "fixed"
+selection = "round_robin"
+interval = "10s"
+
+[dtl.padding]
+active_profile = "quic"
+profiles_file = "profiles.db.json"
+`
+	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	secret, cfg, err := LoadBindConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(secret) != 16 || secret[0] != 0x00 || secret[15] != 0xff {
+		t.Fatalf("unexpected secret: %x", secret)
+	}
+	if cfg.Ports == nil || cfg.Ports.Count() != 2+11 {
+		t.Fatalf("ports not parsed: %+v", cfg.Ports)
+	}
+	if !cfg.PortHopping {
+		t.Fatal("port hopping should default to true when ports are set")
+	}
+	if cfg.Hopping.Mode != HoppingFixed || cfg.Hopping.Interval != 10*time.Second {
+		t.Fatalf("unexpected schedule: %+v", cfg.Hopping)
+	}
+	if cfg.Hopping.Selection != SelectRoundRobin {
+		t.Fatalf("unexpected selection: %v", cfg.Hopping.Selection)
+	}
+	if cfg.GracePeriod != 1500*time.Millisecond {
+		t.Fatalf("unexpected grace period: %v", cfg.GracePeriod)
+	}
+	if cfg.Profile == nil || cfg.Profile.Name != "quic" {
+		t.Fatalf("profile not loaded: %+v", cfg.Profile)
+	}
+	if len(cfg.Profile.SizeQuantiles) != 2 || cfg.Profile.SizeQuantiles[0] != 540 {
+		t.Fatalf("unexpected quantiles: %v", cfg.Profile.SizeQuantiles)
+	}
+	if len(cfg.PaddingFragments) != 1 {
+		t.Fatalf("unexpected padding fragments: %d", len(cfg.PaddingFragments))
+	}
+	if _, err := NewBindFromFile(cfgPath); err != nil {
+		t.Fatalf("NewBindFromFile: %v", err)
+	}
+}
+
+func TestBindConfigFromTOMLErrors(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, content string) string {
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
+	if _, _, err := LoadBindConfig(write("broken.toml", `[master`)); err == nil {
+		t.Fatal("invalid TOML accepted")
+	}
+	if _, _, err := LoadBindConfig(write("short.toml", `[master]
+secret_hex = "00112233"`)); err == nil {
+		t.Fatal("short secret accepted")
+	}
+	if _, _, err := LoadBindConfig(write("badports.toml", `[master]
+secret_hex = "00112233445566778899aabbccddeeff"
+[dtl.hopping]
+ports = "0-100"`)); err == nil {
+		t.Fatal("invalid port spec accepted")
+	}
+	if _, _, err := LoadBindConfig(write("missing.toml", `[master]
+secret_hex = "00112233445566778899aabbccddeeff"
+[dtl.padding]
+profiles_file = "nope.json"`)); err == nil {
+		t.Fatal("missing profiles file accepted")
+	}
+}

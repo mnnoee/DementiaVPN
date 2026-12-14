@@ -54,11 +54,18 @@ type BindConfig struct {
 	// peer has gone silent while we keep sending. Defaults: 3000 ms, 8192 B.
 	StallTimeoutMS int
 	StallBytes     int
+	// Ports is the destination port set used by hopping. When nil it is
+	// derived from Epoch.BasePort/PortSpan.
+	Ports *PortSpec
+	// Hopping controls when and how the port pair rotates.
+	Hopping HoppingSchedule
 	// ByteBudget rotates the port pair after this many bytes on one pair.
 	// Zero disables proactive rotation.
 	ByteBudget int
 	// ByteBudgetMinIntervalMS throttles proactive rotation. Default 50.
 	ByteBudgetMinIntervalMS int
+	// GracePeriod keeps rotated-out sockets readable for late replies.
+	GracePeriod time.Duration
 	// PaddingFragments are real packet snippets used to fill padding.
 	PaddingFragments [][]byte
 	// MaxPacketSize caps the outer UDP payload. Zero means MaxUDPPayload.
@@ -73,6 +80,10 @@ type Bind struct {
 	cfg       BindConfig
 	disguises []Disguise
 	carrier   Carrier
+	ports     *PortSpec
+	planner   *rotationPlanner
+
+	portCounter atomic.Uint64
 
 	activeDisguise   atomic.Uint32
 	lastGoodDisguise atomic.Uint32
@@ -127,7 +138,11 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 	}
 	carrier := cfg.Carrier
 	if carrier == nil {
-		carrier = NewUDPCarrier(cfg.SourcePortHopping)
+		udp := NewUDPCarrier(cfg.SourcePortHopping)
+		if cfg.GracePeriod > 0 {
+			udp.grace = cfg.GracePeriod
+		}
+		carrier = udp
 	}
 	if cfg.Profile == nil {
 		cfg.Profile = DefaultTrafficProfile()
@@ -181,6 +196,28 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 		carrier:   carrier,
 		replay:    make(map[replayKey]*replay.Filter),
 	}
+	if cfg.Ports == nil {
+		lo := cfg.Epoch.BasePort
+		hi := lo
+		if cfg.Epoch.PortSpan > 0 {
+			hi = lo + cfg.Epoch.PortSpan - 1
+		}
+		if spec, err := ParsePortSpec(fmt.Sprintf("%d-%d", lo, hi)); err == nil {
+			b.cfg.Ports = spec
+		}
+	}
+	if b.cfg.Hopping.Mode == "" {
+		b.cfg.Hopping = HoppingSchedule{
+			Mode:        HoppingHybrid,
+			Selection:   SelectEpochDeterministic,
+			IntervalMin: 5 * time.Second,
+			IntervalMax: 20 * time.Second,
+			BytesMin:    10240,
+			BytesMax:    12288,
+		}
+	}
+	b.ports = b.cfg.Ports
+	b.planner = newRotationPlanner(b.cfg.Hopping)
 	b.initPending.Store(true)
 	return b
 }
@@ -361,13 +398,10 @@ func (b *Bind) currentPortOverride(epoch uint64) (uint16, bool) {
 
 // randomPort picks a destination port from the configured pool.
 func (b *Bind) randomPort() uint16 {
-	var rnd [2]byte
-	_, _ = rand.Read(rnd[:])
-	port := b.cfg.Epoch.BasePort
-	if b.cfg.Epoch.PortSpan > 0 {
-		port += binary.BigEndian.Uint16(rnd[:]) % b.cfg.Epoch.PortSpan
+	if b.ports != nil {
+		return b.ports.Random()
 	}
-	return port
+	return b.cfg.Epoch.BasePort
 }
 
 // destinationPort picks the peer port for the current disguise: canonical
@@ -380,7 +414,7 @@ func (b *Bind) destinationPort(keys EpochKeys) uint16 {
 			return lo
 		}
 	}
-	port := keys.ActivePort
+	port := b.pickPort(keys)
 	if ov, ok := b.currentPortOverride(keys.EpochID); ok {
 		port = ov
 	}
@@ -427,6 +461,7 @@ func (b *Bind) rotateAndSwitch(keys EpochKeys) bool {
 	b.markPairRotated()
 	b.switchPersonality()
 	b.metrics.reset()
+	b.planner.reset(time.Now(), 0)
 	return true
 }
 
@@ -440,26 +475,29 @@ func (b *Bind) degradeNow() {
 	b.rotateAndSwitch(b.cache.currentKeys(time.Now()))
 }
 
-// maybeBudgetRotate rotates the port pair before a per-flow quota is hit.
+// maybeBudgetRotate rotates the port pair according to the configured
+// schedule (time, bytes or hybrid).
 func (b *Bind) maybeBudgetRotate(keys EpochKeys) {
-	if b.cfg.ByteBudget <= 0 || b.bytesOnPair.Load() < uint64(b.cfg.ByteBudget) {
+	now := time.Now()
+	if !b.planner.due(now, int(b.bytesOnPair.Load())) {
 		return
 	}
-	now := time.Now().UnixNano()
-	if now-b.lastBudgetRotate.Load() < int64(time.Duration(b.cfg.ByteBudgetMinIntervalMS)*time.Millisecond) {
+	nano := now.UnixNano()
+	if nano-b.lastBudgetRotate.Load() < int64(time.Duration(b.cfg.ByteBudgetMinIntervalMS)*time.Millisecond) {
 		return
 	}
 	if !b.rotating.CompareAndSwap(false, true) {
 		return
 	}
 	defer b.rotating.Store(false)
-	b.lastBudgetRotate.Store(now)
+	b.lastBudgetRotate.Store(nano)
 
 	if b.cfg.PortHopping {
 		b.setPortOverride(keys.EpochID, b.randomPort())
 	}
 	_ = b.carrier.Rotate()
 	b.markPairRotated()
+	b.planner.reset(now, 0)
 }
 
 // switchPersonality moves the sender to the next disguise in the pool.

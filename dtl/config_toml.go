@@ -1,0 +1,133 @@
+package dtl
+
+import (
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/BurntSushi/toml"
+)
+
+// TomlConfig is the primary user-facing configuration format. JSON configs
+// from older deployments are still accepted by BindConfigFromFile.
+type TomlConfig struct {
+	Master struct {
+		SecretHex string `toml:"secret_hex"`
+	} `toml:"master"`
+	DTL struct {
+		ProtocolPool      string `toml:"protocol_pool"`
+		ProbeDefense      bool   `toml:"probe_defense"`
+		DecoyBurst        int    `toml:"decoy_burst"`
+		ChaosTraffic      bool   `toml:"chaos_traffic"`
+		StallTimeoutMS    int    `toml:"stall_timeout_ms"`
+		StallBytes        int    `toml:"stall_bytes"`
+		SourcePortHopping bool   `toml:"source_port_hopping"`
+		PortHopping       *bool  `toml:"port_hopping"`
+		GracePeriodMS     int    `toml:"grace_period_ms"`
+		Epoch             struct {
+			MinDurationSec int `toml:"min_duration_sec"`
+			MaxDurationSec int `toml:"max_duration_sec"`
+			DriftOffsetSec int `toml:"drift_offset_sec"`
+		} `toml:"epoch"`
+		Hopping struct {
+			Enabled     *bool  `toml:"enabled"`
+			Ports       string `toml:"ports"`
+			BasePort    uint16 `toml:"base_port"`
+			PortSpan    uint16 `toml:"port_span"`
+			Mode        string `toml:"mode"`
+			Selection   string `toml:"selection"`
+			Interval    string `toml:"interval"`
+			IntervalMin string `toml:"interval_min"`
+			IntervalMax string `toml:"interval_max"`
+			BytesMin    int    `toml:"bytes_min"`
+			BytesMax    int    `toml:"bytes_max"`
+		} `toml:"hopping"`
+		Padding struct {
+			ActiveProfile string `toml:"active_profile"`
+			MaxPacketSize int    `toml:"max_packet_size"`
+			ProfilesFile  string `toml:"profiles_file"`
+		} `toml:"padding"`
+	} `toml:"dtl"`
+}
+
+// LoadBindConfig reads a TOML config (primary format) or a legacy JSON one.
+func LoadBindConfig(path string) ([]byte, BindConfig, error) {
+	if strings.EqualFold(filepath.Ext(path), ".toml") {
+		return BindConfigFromTOML(path)
+	}
+	return BindConfigFromFile(path)
+}
+
+// BindConfigFromTOML parses a TOML config file.
+func BindConfigFromTOML(path string) ([]byte, BindConfig, error) {
+	var tc TomlConfig
+	if _, err := toml.DecodeFile(path, &tc); err != nil {
+		return nil, BindConfig{}, fmt.Errorf("dtl: parse config %s: %w", path, err)
+	}
+	secret, err := hex.DecodeString(tc.Master.SecretHex)
+	if err != nil {
+		return nil, BindConfig{}, fmt.Errorf("dtl: master.secret_hex: %w", err)
+	}
+	if len(secret) < 16 {
+		return nil, BindConfig{}, fmt.Errorf("dtl: master secret is %d bytes, need at least 16", len(secret))
+	}
+
+	cfg := BindConfig{
+		Epoch: EpochConfig{
+			MinDuration: time.Duration(tc.DTL.Epoch.MinDurationSec) * time.Second,
+			MaxDuration: time.Duration(tc.DTL.Epoch.MaxDurationSec) * time.Second,
+			DriftOffset: time.Duration(tc.DTL.Epoch.DriftOffsetSec) * time.Second,
+		},
+		ProtocolPool:      tc.DTL.ProtocolPool,
+		ProbeDefense:      tc.DTL.ProbeDefense,
+		DecoyBurst:        tc.DTL.DecoyBurst,
+		ChaosTraffic:      tc.DTL.ChaosTraffic,
+		StallTimeoutMS:    tc.DTL.StallTimeoutMS,
+		StallBytes:        tc.DTL.StallBytes,
+		SourcePortHopping: tc.DTL.SourcePortHopping,
+		GracePeriod:       time.Duration(tc.DTL.GracePeriodMS) * time.Millisecond,
+		MaxPacketSize:     tc.DTL.Padding.MaxPacketSize,
+	}
+
+	h := tc.DTL.Hopping
+	if h.Ports != "" {
+		spec, err := ParsePortSpec(h.Ports)
+		if err != nil {
+			return nil, BindConfig{}, err
+		}
+		cfg.Ports = spec
+		cfg.PortHopping = true
+	} else if h.BasePort != 0 {
+		cfg.Epoch.BasePort = h.BasePort
+		cfg.Epoch.PortSpan = h.PortSpan
+		cfg.PortHopping = true
+	}
+	if h.Enabled != nil {
+		cfg.PortHopping = *h.Enabled
+	}
+	cfg.Hopping, err = ParseHoppingSchedule(h.Mode, h.Selection, h.Interval, h.IntervalMin, h.IntervalMax, h.BytesMin, h.BytesMax)
+	if err != nil {
+		return nil, BindConfig{}, err
+	}
+
+	if pf := tc.DTL.Padding.ProfilesFile; pf != "" {
+		dbPath := pf
+		if !filepath.IsAbs(dbPath) {
+			dbPath = filepath.Join(filepath.Dir(path), dbPath)
+		}
+		data, err := os.ReadFile(dbPath)
+		if err != nil {
+			return nil, BindConfig{}, fmt.Errorf("dtl: profiles_file: %w", err)
+		}
+		var db FileConfig
+		if err := json.Unmarshal(data, &db); err != nil {
+			return nil, BindConfig{}, fmt.Errorf("dtl: profiles_file %s: %w", dbPath, err)
+		}
+		applyProfiles(&cfg, db.Profiles, tc.DTL.Padding.ActiveProfile, cfg.ChaosTraffic)
+	}
+	return secret, cfg, nil
+}
