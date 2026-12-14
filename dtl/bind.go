@@ -246,11 +246,7 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 
 	dst := e.AddrPort
 	if b.cfg.PortHopping {
-		port := keys.ActivePort
-		if ov, ok := b.currentPortOverride(keys.EpochID); ok {
-			port = ov
-		}
-		dst = netip.AddrPortFrom(dst.Addr(), port)
+		dst = netip.AddrPortFrom(dst.Addr(), b.destinationPort(keys))
 	}
 
 	for _, buf := range bufs {
@@ -370,6 +366,23 @@ func (b *Bind) randomPort() uint16 {
 	port := b.cfg.Epoch.BasePort
 	if b.cfg.Epoch.PortSpan > 0 {
 		port += binary.BigEndian.Uint16(rnd[:]) % b.cfg.Epoch.PortSpan
+	}
+	return port
+}
+
+// destinationPort picks the peer port for the current disguise: canonical
+// protocols always use their well-known port, everything else uses the
+// hopping pool (with an emergency override after a stall).
+func (b *Bind) destinationPort(keys EpochKeys) uint16 {
+	d := b.currentDisguise()
+	if d.PortMode() == PortModeCanonical {
+		if lo, _ := d.DefaultPortRange(); lo != 0 {
+			return lo
+		}
+	}
+	port := keys.ActivePort
+	if ov, ok := b.currentPortOverride(keys.EpochID); ok {
+		port = ov
 	}
 	return port
 }

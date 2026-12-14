@@ -101,7 +101,7 @@ func (b *Bind) sendDecoy(ep *Endpoint) error {
 	keys := b.cache.currentKeys(time.Now())
 	dst := ep.AddrPort
 	if b.cfg.PortHopping {
-		dst = netip.AddrPortFrom(dst.Addr(), keys.ActivePort)
+		dst = netip.AddrPortFrom(dst.Addr(), b.destinationPort(keys))
 	}
 	pkt, err := b.seal(keys, b.seq.Add(1)-1, FlagDecoy, nil, false)
 	if err != nil {

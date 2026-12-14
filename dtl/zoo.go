@@ -86,6 +86,7 @@ func ntpDisguise() *templateDisguise {
 		probeReply: reply,
 		portLo:     123,
 		portHi:     123,
+		portMode:   PortModeCanonical,
 	}
 }
 
@@ -138,6 +139,7 @@ func coapDisguise() *templateDisguise {
 		probeReply: reply,
 		portLo:     5683,
 		portHi:     5683,
+		portMode:   PortModeCanonical,
 	}
 }
 
@@ -154,6 +156,7 @@ func radiusDisguise() *templateDisguise {
 		probeReply: reply,
 		portLo:     1812,
 		portHi:     1812,
+		portMode:   PortModeCanonical,
 	}
 }
 
@@ -169,6 +172,7 @@ func tftpDisguise() *templateDisguise {
 		probeReply: reply,
 		portLo:     69,
 		portHi:     69,
+		portMode:   PortModeCanonical,
 	}
 }
 
@@ -216,6 +220,7 @@ func syslogDisguise() *templateDisguise {
 		probeReply: append([]byte(nil), h...),
 		portLo:     514,
 		portHi:     514,
+		portMode:   PortModeCanonical,
 	}
 }
 

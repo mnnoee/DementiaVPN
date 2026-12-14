@@ -6,6 +6,19 @@ import (
 	"io"
 )
 
+// PortMode describes how a disguise interacts with the hopping port pool.
+type PortMode int
+
+const (
+	// PortModeAny is used by protocols DPI recognizes regardless of port
+	// (QUIC, STUN, RTP, SIP): they may use the wide hopping pool.
+	PortModeAny PortMode = iota
+	// PortModeCanonical is used by port-gated protocols (DNS, NTP, SNMP...):
+	// packets must be sent to the canonical destination port and hopping
+	// happens by changing the local source port only.
+	PortModeCanonical
+)
+
 // Disguise defines the outer protocol framing of DTL packets. Implementations
 // must produce structurally valid packets of the mimicked protocol so a DPI
 // engine classifies the flow as that protocol rather than "unknown".
@@ -13,6 +26,8 @@ type Disguise interface {
 	Name() string
 	// DefaultPortRange is the destination port range the real protocol uses.
 	DefaultPortRange() (uint16, uint16)
+	// PortMode tells the bind whether the disguise may use arbitrary ports.
+	PortMode() PortMode
 	// HeaderLen returns the outer framing size for the given form.
 	HeaderLen(init bool) int
 	// MinSessionInitSize is the smallest datagram allowed for the first packet
@@ -110,6 +125,7 @@ type quicDisguise struct{}
 
 func (quicDisguise) Name() string                       { return "quic" }
 func (quicDisguise) DefaultPortRange() (uint16, uint16) { return 443, 443 }
+func (quicDisguise) PortMode() PortMode                 { return PortModeAny }
 func (quicDisguise) HeaderLen(init bool) int {
 	if init {
 		return quicInitHeaderLen
@@ -241,6 +257,7 @@ type stunDisguise struct{}
 
 func (stunDisguise) Name() string                       { return "stun" }
 func (stunDisguise) DefaultPortRange() (uint16, uint16) { return 3478, 3478 }
+func (stunDisguise) PortMode() PortMode                 { return PortModeAny }
 func (stunDisguise) HeaderLen(bool) int                 { return stunOuterLen }
 func (stunDisguise) MinSessionInitSize() int            { return stunOuterLen + HeaderSize }
 
@@ -323,6 +340,7 @@ type dnsDisguise struct{}
 
 func (dnsDisguise) Name() string                       { return "dns" }
 func (dnsDisguise) DefaultPortRange() (uint16, uint16) { return 53, 53 }
+func (dnsDisguise) PortMode() PortMode                 { return PortModeCanonical }
 func (dnsDisguise) HeaderLen(bool) int                 { return dnsOuterLen }
 func (dnsDisguise) MinSessionInitSize() int            { return dnsOuterLen + HeaderSize }
 
@@ -418,10 +436,14 @@ type templateDisguise struct {
 	probeReply  []byte
 	portLo      uint16
 	portHi      uint16
+	portMode    PortMode
 	minInitSize int
 }
 
 func (d *templateDisguise) Name() string { return d.name }
+func (d *templateDisguise) PortMode() PortMode {
+	return d.portMode
+}
 func (d *templateDisguise) DefaultPortRange() (uint16, uint16) {
 	if d.portLo == 0 && d.portHi == 0 {
 		return 1024, 65535
@@ -505,6 +527,7 @@ var snmpSysDescrOID = []byte{0x2b, 0x06, 0x01, 0x02, 0x01, 0x01, 0x01, 0x00}
 
 func (snmpDisguise) Name() string                       { return "snmp" }
 func (snmpDisguise) DefaultPortRange() (uint16, uint16) { return 161, 161 }
+func (snmpDisguise) PortMode() PortMode                 { return PortModeCanonical }
 func (snmpDisguise) HeaderLen(bool) int                 { return snmpOuterLen }
 func (snmpDisguise) MinSessionInitSize() int            { return snmpOuterLen + HeaderSize }
 
