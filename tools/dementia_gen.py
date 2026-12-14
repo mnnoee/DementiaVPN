@@ -157,7 +157,7 @@ def build_profile_from_pcaps(pcap_dir):
     for proto, data in sorted(buckets.items()):
         size_q = compute_quantiles(data["lengths"])
         p90 = size_q.get("p90", 0)
-        safe_mtu = max(1200, min(1380, int(p90) - 48)) if p90 > 1250 else 1280
+        safe_mtu = max(1240, min(1280, int(p90) - 48)) if p90 > 1250 else 1280
         profiles[proto] = {
             "sample_count": len(data["lengths"]),
             "size_quantiles": size_q,
