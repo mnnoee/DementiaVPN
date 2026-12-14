@@ -39,6 +39,7 @@ type BindConfig struct {
 // into DTL packets and unwraps them on receive.
 type Bind struct {
 	engine *EpochEngine
+	cache  *keyCache
 	cfg    BindConfig
 
 	mu   sync.Mutex
@@ -77,8 +78,10 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 			cfg.PaddingFragments = append(cfg.PaddingFragments, cfg.Templates[i].Header)
 		}
 	}
+	engine := NewEpochEngine(masterSecret, cfg.Epoch)
 	return &Bind{
-		engine: NewEpochEngine(masterSecret, cfg.Epoch),
+		engine: engine,
+		cache:  newKeyCache(engine),
 		cfg:    cfg,
 		replay: make(map[replayKey]*replay.Filter),
 	}
@@ -147,7 +150,7 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	if !ok {
 		return conn.ErrWrongEndpointType
 	}
-	keys := b.engine.Keys(b.engine.EpochAt(time.Now()))
+	keys := b.cache.currentKeys(time.Now())
 	dst := e.AddrPort
 	if b.cfg.PortHopping {
 		dst = netip.AddrPortFrom(dst.Addr(), keys.ActivePort)
@@ -246,8 +249,7 @@ func (b *Bind) openPacket(pkt []byte, addr netip.AddrPort) (inner []byte, epochI
 	if len(pkt) < MinOuterHeader+HeaderSize {
 		return nil, 0, false
 	}
-	cur := b.engine.EpochAt(time.Now())
-	window := b.engine.Window(cur)
+	window, keys := b.cache.windowKeys(time.Now())
 	var tried [3]uint64
 	for i, id := range window {
 		duplicate := false
@@ -262,13 +264,12 @@ func (b *Bind) openPacket(pkt []byte, addr netip.AddrPort) (inner []byte, epochI
 		}
 		tried[i] = id
 
-		keys := b.engine.Keys(id)
-		tmpl := &b.cfg.Templates[int(keys.MimicProfileID)%len(b.cfg.Templates)]
+		tmpl := &b.cfg.Templates[int(keys[i].MimicProfileID)%len(b.cfg.Templates)]
 		outerLen := len(tmpl.Header)
 		if len(pkt) < outerLen+HeaderSize {
 			continue
 		}
-		fields, valid := OpenHeader(&keys.HeaderKey, pkt[:outerLen], pkt[outerLen:outerLen+HeaderSize])
+		fields, valid := OpenHeader(&keys[i].HeaderKey, pkt[:outerLen], pkt[outerLen:outerLen+HeaderSize])
 		if !valid {
 			continue
 		}
