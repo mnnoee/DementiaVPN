@@ -1,0 +1,63 @@
+package dtl
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func writeConfig(t *testing.T, content string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "dementia.json")
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func TestBindConfigFromFile(t *testing.T) {
+	path := writeConfig(t, `{
+		"protocol_version": "dementia-v1",
+		"master_secret_hex": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+		"epoch_settings": {"min_duration_sec": 30, "max_duration_sec": 90, "allowed_drift_epochs": 1},
+		"port_hopping": {"enabled": true, "base_port": 20000, "port_span": 2000},
+		"probe_defense": true,
+		"decoy_burst": 2,
+		"source_port_hopping": true
+	}`)
+	secret, cfg, err := BindConfigFromFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(secret) != 32 || secret[0] != 0x00 || secret[31] != 0xff {
+		t.Fatalf("unexpected secret: %x", secret)
+	}
+	if cfg.Epoch.MinDuration != 30*time.Second || cfg.Epoch.MaxDuration != 90*time.Second {
+		t.Fatalf("unexpected epoch durations: %+v", cfg.Epoch)
+	}
+	if cfg.Epoch.BasePort != 20000 || cfg.Epoch.PortSpan != 2000 {
+		t.Fatalf("unexpected port pool: %+v", cfg.Epoch)
+	}
+	if !cfg.PortHopping || !cfg.SourcePortHopping || !cfg.ProbeDefense || cfg.DecoyBurst != 2 {
+		t.Fatalf("unexpected flags: %+v", cfg)
+	}
+	if _, err := NewBindFromFile(path); err != nil {
+		t.Fatalf("NewBindFromFile: %v", err)
+	}
+}
+
+func TestBindConfigFromFileErrors(t *testing.T) {
+	if _, _, err := BindConfigFromFile(filepath.Join(t.TempDir(), "missing.json")); err == nil {
+		t.Fatal("missing file accepted")
+	}
+	if _, _, err := BindConfigFromFile(writeConfig(t, `{`)); err == nil {
+		t.Fatal("invalid JSON accepted")
+	}
+	if _, _, err := BindConfigFromFile(writeConfig(t, `{"master_secret_hex": "zz"}`)); err == nil {
+		t.Fatal("invalid hex accepted")
+	}
+	if _, _, err := BindConfigFromFile(writeConfig(t, `{"master_secret_hex": "00112233"}`)); err == nil {
+		t.Fatal("short secret accepted")
+	}
+}

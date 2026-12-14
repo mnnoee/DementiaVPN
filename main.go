@@ -16,6 +16,7 @@ import (
 
 	"dementia/conn"
 	"dementia/device"
+	"dementia/dtl"
 	"dementia/ipc"
 	"dementia/tun"
 	"golang.org/x/sys/unix"
@@ -30,6 +31,7 @@ const (
 	ENV_WG_TUN_FD             = "WG_TUN_FD"
 	ENV_WG_UAPI_FD            = "WG_UAPI_FD"
 	ENV_WG_PROCESS_FOREGROUND = "WG_PROCESS_FOREGROUND"
+	ENV_DEMENTIA_CONFIG       = "DEMENTIA_CONFIG"
 )
 
 func printUsage() {
@@ -222,7 +224,17 @@ func main() {
 		return
 	}
 
-	device := device.NewDevice(tdev, conn.NewDefaultBind(), logger)
+	var bind conn.Bind = conn.NewDefaultBind()
+	if configPath := os.Getenv(ENV_DEMENTIA_CONFIG); configPath != "" {
+		dementiaBind, err := dtl.NewBindFromFile(configPath)
+		if err != nil {
+			logger.Errorf("Failed to load Dementia config: %v", err)
+			os.Exit(ExitSetupFailed)
+		}
+		bind = dementiaBind
+	}
+
+	device := device.NewDevice(tdev, bind, logger)
 
 	logger.Verbosef("Device started")
 
