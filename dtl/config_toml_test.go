@@ -53,6 +53,14 @@ control_addr = "10.200.0.1:7777"
 pool_cidr = "10.200.0.0/24"
 idle_timeout = "30s"
 max_ttl = "1h"
+
+[dtl.tcp_fallback]
+enabled = true
+force = true
+self_sni = "vpn.my-domain.tld"
+listen_addr = "10.200.0.1:443"
+fallback_addr = "127.0.0.1:8443"
+send_queue_size = 32
 `
 	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
@@ -106,6 +114,15 @@ max_ttl = "1h"
 	}
 	if cfg.Ephemeral.IdleTimeout != 30*time.Second || cfg.Ephemeral.MaxTTL != time.Hour {
 		t.Fatalf("unexpected ephemeral timeouts: %+v", cfg.Ephemeral)
+	}
+	if !cfg.TCPFallback.Enabled || !cfg.TCPFallback.Force || cfg.TCPFallback.SelfSNI != "vpn.my-domain.tld" {
+		t.Fatalf("unexpected tcp fallback: %+v", cfg.TCPFallback)
+	}
+	if cfg.TCPFallback.ListenAddr.String() != "10.200.0.1:443" || cfg.TCPFallback.FallbackAddr.String() != "127.0.0.1:8443" {
+		t.Fatalf("unexpected tcp fallback addresses: %+v", cfg.TCPFallback)
+	}
+	if cfg.TCPFallback.SendQueueSize != 32 {
+		t.Fatalf("unexpected send queue size: %d", cfg.TCPFallback.SendQueueSize)
 	}
 	if _, err := NewBindFromFile(cfgPath); err != nil {
 		t.Fatalf("NewBindFromFile: %v", err)

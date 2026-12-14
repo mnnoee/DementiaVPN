@@ -61,6 +61,14 @@ type TomlConfig struct {
 			NTSBootstrap    bool     `toml:"nts_bootstrap"`
 			NTSServers      []string `toml:"nts_servers"`
 		} `toml:"vrtc"`
+		TCPFallback struct {
+			Enabled       bool   `toml:"enabled"`
+			Force         bool   `toml:"force"`
+			SelfSNI       string `toml:"self_sni"`
+			ListenAddr    string `toml:"listen_addr"`
+			FallbackAddr  string `toml:"fallback_addr"`
+			SendQueueSize int    `toml:"send_queue_size"`
+		} `toml:"tcp_fallback"`
 	} `toml:"dtl"`
 	Ephemeral struct {
 		Enabled     bool   `toml:"enabled"`
@@ -195,6 +203,28 @@ func BindConfigFromTOML(path string) ([]byte, BindConfig, error) {
 	}
 	if cfg.Ephemeral.IdleTimeout <= 0 {
 		cfg.Ephemeral.IdleTimeout = 30 * time.Second
+	}
+
+	tf := tc.DTL.TCPFallback
+	cfg.TCPFallback = TCPFallbackConfig{
+		Enabled:       tf.Enabled,
+		Force:         tf.Force,
+		SelfSNI:       tf.SelfSNI,
+		SendQueueSize: tf.SendQueueSize,
+	}
+	if tf.ListenAddr != "" {
+		ap, err := netip.ParseAddrPort(tf.ListenAddr)
+		if err != nil {
+			return nil, BindConfig{}, fmt.Errorf("dtl: tcp_fallback.listen_addr: %w", err)
+		}
+		cfg.TCPFallback.ListenAddr = ap
+	}
+	if tf.FallbackAddr != "" {
+		ap, err := netip.ParseAddrPort(tf.FallbackAddr)
+		if err != nil {
+			return nil, BindConfig{}, fmt.Errorf("dtl: tcp_fallback.fallback_addr: %w", err)
+		}
+		cfg.TCPFallback.FallbackAddr = ap
 	}
 
 	if pf := tc.DTL.Padding.ProfilesFile; pf != "" {

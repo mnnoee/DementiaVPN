@@ -1,0 +1,170 @@
+package dtl
+
+import (
+	"fmt"
+	"net"
+	"net/netip"
+	"strings"
+	"testing"
+	"time"
+
+	"dementia/conn"
+)
+
+func newTCPEngine() *EpochEngine {
+	return NewEpochEngine([]byte("tcp-test-secret"), EpochConfig{})
+}
+
+func receiveTCP(t *testing.T, c *TCPCarrier) ([]byte, *Endpoint) {
+	t.Helper()
+	type result struct {
+		payload []byte
+		ep      *Endpoint
+	}
+	ch := make(chan result, 1)
+	go func() {
+		buf := make([]byte, 4096)
+		sizes := []int{0}
+		eps := []conn.Endpoint{nil}
+		_, err := c.Receive([][]byte{buf}, sizes, eps)
+		if err != nil || sizes[0] == 0 {
+			ch <- result{}
+			return
+		}
+		ep, _ := eps[0].(*Endpoint)
+		ch <- result{payload: append([]byte(nil), buf[:sizes[0]]...), ep: ep}
+	}()
+	select {
+	case r := <-ch:
+		if r.payload == nil {
+			t.Fatal("TCP carrier returned no payload")
+		}
+		return r.payload, r.ep
+	case <-time.After(5 * time.Second):
+		t.Fatal("timeout waiting for TCP carrier data")
+		return nil, nil
+	}
+}
+
+func TestTCPCarrierExchange(t *testing.T) {
+	engine := newTCPEngine()
+	srv := NewTCPCarrier(TCPCarrierConfig{
+		Role: "server", SelfSNI: "vpn.test.lab", SendQueueSize: 8, Engine: engine,
+	})
+	port, err := srv.Open(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	cli := NewTCPCarrier(TCPCarrierConfig{
+		Role: "client", SelfSNI: "vpn.test.lab", SendQueueSize: 8, Engine: engine,
+	})
+	if _, err := cli.Open(0); err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	serverAddr := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port)
+	if err := cli.SendTo([]byte("hello tcp"), serverAddr); err != nil {
+		t.Fatal(err)
+	}
+	got, ep := receiveTCP(t, srv)
+	if string(got) != "hello tcp" {
+		t.Fatalf("server received %q", got)
+	}
+	if ep == nil || ep.AddrPort.Port() == 0 {
+		t.Fatal("missing client endpoint")
+	}
+	if err := srv.SendTo([]byte("world tcp"), ep.AddrPort); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = receiveTCP(t, cli)
+	if string(got) != "world tcp" {
+		t.Fatalf("client received %q", got)
+	}
+}
+
+func TestTCPCarrierFallback(t *testing.T) {
+	// Decoy HTTPS-like service: greets and echoes.
+	decoy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer decoy.Close()
+	go func() {
+		for {
+			c, err := decoy.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = c.Write([]byte("DECOY-BANNER\n"))
+				buf := make([]byte, 1024)
+				for {
+					n, err := c.Read(buf)
+					if n > 0 {
+						_, _ = c.Write(buf[:n])
+					}
+					if err != nil {
+						return
+					}
+				}
+			}(c)
+		}
+	}()
+
+	srv := NewTCPCarrier(TCPCarrierConfig{
+		Role:         "server",
+		SelfSNI:      "vpn.test.lab",
+		FallbackAddr: decoy.Addr().(*net.TCPAddr).AddrPort(),
+		Engine:       newTCPEngine(),
+	})
+	port, err := srv.Open(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	raw, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	_ = raw.SetDeadline(time.Now().Add(5 * time.Second))
+	request := "GET / HTTP/1.0\r\nHost: vpn.test.lab\r\n\r\n"
+	if _, err := raw.Write([]byte(request)); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 512)
+	n, err := raw.Read(buf)
+	if err != nil {
+		t.Fatalf("probe was not spliced to the fallback: %v", err)
+	}
+	if !strings.HasPrefix(string(buf[:n]), "DECOY-BANNER") {
+		t.Fatalf("unexpected fallback response %q", buf[:n])
+	}
+}
+
+func TestEnqueueDropHead(t *testing.T) {
+	q := make(chan []byte, 2)
+	enqueueDropHead(q, []byte("a"))
+	enqueueDropHead(q, []byte("b"))
+	done := make(chan struct{})
+	go func() {
+		enqueueDropHead(q, []byte("c"))
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(time.Second):
+		t.Fatal("enqueue blocked on a full queue")
+	}
+	if got := string(<-q); got != "b" {
+		t.Fatalf("oldest packet not dropped: %q", got)
+	}
+	if got := string(<-q); got != "c" {
+		t.Fatalf("newest packet missing: %q", got)
+	}
+}

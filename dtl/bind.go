@@ -59,6 +59,8 @@ type BindConfig struct {
 	MaxRotationsPerEpoch int
 	// VRTC configures in-band virtual clock synchronization.
 	VRTC VRTCConfig
+	// TCPFallback configures the TLS 1.3 fallback carrier.
+	TCPFallback TCPFallbackConfig
 	// Ephemeral configures temporary in-RAM WireGuard sessions.
 	Ephemeral EphemeralSettings
 	// Ports is the destination port set used by hopping. When nil it is
@@ -154,13 +156,29 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 	if len(disguises) == 0 {
 		disguises = PoolByName("strict")
 	}
+	engine := NewEpochEngine(masterSecret, cfg.Epoch)
 	carrier := cfg.Carrier
 	if carrier == nil {
-		udp := NewUDPCarrier(cfg.SourcePortHopping)
-		if cfg.GracePeriod > 0 {
-			udp.grace = cfg.GracePeriod
+		if cfg.TCPFallback.Enabled && cfg.TCPFallback.Force {
+			role := "client"
+			if cfg.TCPFallback.ListenAddr.IsValid() {
+				role = "server"
+			}
+			carrier = NewTCPCarrier(TCPCarrierConfig{
+				Role:          role,
+				SelfSNI:       cfg.TCPFallback.SelfSNI,
+				ListenAddr:    cfg.TCPFallback.ListenAddr,
+				FallbackAddr:  cfg.TCPFallback.FallbackAddr,
+				SendQueueSize: cfg.TCPFallback.SendQueueSize,
+				Engine:        engine,
+			})
+		} else {
+			udp := NewUDPCarrier(cfg.SourcePortHopping)
+			if cfg.GracePeriod > 0 {
+				udp.grace = cfg.GracePeriod
+			}
+			carrier = udp
 		}
-		carrier = udp
 	}
 	if cfg.Profile == nil {
 		cfg.Profile = DefaultTrafficProfile()
@@ -211,7 +229,6 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 			}
 		}
 	}
-	engine := NewEpochEngine(masterSecret, cfg.Epoch)
 	if cfg.VRTC.SyncIntervalMin <= 0 {
 		cfg.VRTC.SyncIntervalMin = 4 * time.Minute
 	}

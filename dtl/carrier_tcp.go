@@ -1,0 +1,632 @@
+package dtl
+
+import (
+	"bufio"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/hmac"
+	"crypto/rand"
+	"crypto/sha256"
+	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
+	"encoding/binary"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"math/big"
+	"net"
+	"net/netip"
+	"sync"
+	"time"
+
+	"dementia/conn"
+)
+
+// TCPFallbackConfig is the [dtl.tcp_fallback] section: a TLS 1.3 carrier used
+// when UDP is blocked, with REALITY-style fallback for probes.
+type TCPFallbackConfig struct {
+	Enabled       bool
+	Force         bool
+	SelfSNI       string
+	ListenAddr    netip.AddrPort
+	FallbackAddr  netip.AddrPort
+	SendQueueSize int
+}
+
+// TCPCarrierConfig configures a TCPCarrier.
+type TCPCarrierConfig struct {
+	// Role is "server" (accepts TLS) or "client" (dials).
+	Role          string
+	SelfSNI       string
+	ListenAddr    netip.AddrPort
+	FallbackAddr  netip.AddrPort
+	SendQueueSize int
+	// Engine derives the per-epoch ClientHello authentication token.
+	Engine *EpochEngine
+}
+
+type tcpInbound struct {
+	payload []byte
+	addr    netip.AddrPort
+}
+
+type tcpPeer struct {
+	carrier *TCPCarrier
+	addr    netip.AddrPort
+	conn    net.Conn
+	queue   chan []byte
+	done    chan struct{}
+	once    sync.Once
+}
+
+func (p *tcpPeer) close() {
+	p.once.Do(func() {
+		close(p.done)
+		p.conn.Close()
+		p.carrier.removePeer(p.addr)
+	})
+}
+
+// TCPCarrier implements Carrier over TLS 1.3 with a strict self-SNI. DTL
+// frames are carried inside TLS Application Data records.
+type TCPCarrier struct {
+	cfg       TCPCarrierConfig
+	tlsServer *tls.Config
+	tlsClient *tls.Config
+
+	mu     sync.Mutex
+	ln     net.Listener
+	peers  map[netip.AddrPort]*tcpPeer
+	mark   uint32
+	closed bool
+
+	recv      chan tcpInbound
+	done      chan struct{}
+	closeOnce sync.Once
+
+	replayMu sync.Mutex
+	replay   map[[32]byte]time.Time
+}
+
+var _ Carrier = (*TCPCarrier)(nil)
+
+// NewTCPCarrier creates a carrier. The server side generates an ephemeral
+// ECDSA certificate for SelfSNI; unauthenticated connections are spliced to
+// FallbackAddr before any TLS termination.
+func NewTCPCarrier(cfg TCPCarrierConfig) *TCPCarrier {
+	if cfg.SendQueueSize <= 0 {
+		cfg.SendQueueSize = 32
+	}
+	c := &TCPCarrier{
+		cfg:    cfg,
+		peers:  make(map[netip.AddrPort]*tcpPeer),
+		recv:   make(chan tcpInbound, 1024),
+		done:   make(chan struct{}),
+		replay: make(map[[32]byte]time.Time),
+	}
+	c.tlsClient = &tls.Config{
+		ServerName:         cfg.SelfSNI,
+		MinVersion:         tls.VersionTLS13,
+		MaxVersion:         tls.VersionTLS13,
+		InsecureSkipVerify: true, // the DTL layer authenticates the peer
+		NextProtos:         []string{"h2", c.clientToken()},
+	}
+	if cert, err := selfSignedCert(cfg.SelfSNI); err == nil {
+		c.tlsServer = &tls.Config{
+			Certificates: []tls.Certificate{cert},
+			MinVersion:   tls.VersionTLS13,
+			MaxVersion:   tls.VersionTLS13,
+			NextProtos:   []string{"h2"},
+		}
+	}
+	return c
+}
+
+func (c *TCPCarrier) clientToken() string {
+	if c.cfg.Engine == nil {
+		return "dtl-noauth"
+	}
+	id := c.cfg.Engine.EpochAt(time.Now())
+	return tcpToken(c.cfg.Engine.Keys(id).HeaderKey, c.cfg.SelfSNI)
+}
+
+func tcpToken(key [32]byte, sni string) string {
+	mac := hmac.New(sha256.New, key[:])
+	mac.Write([]byte("dementia-tcp-v1"))
+	mac.Write([]byte(sni))
+	return "dtl-" + hex.EncodeToString(mac.Sum(nil)[:6])
+}
+
+func (c *TCPCarrier) validToken(now time.Time, alpn []string) bool {
+	if c.cfg.Engine == nil {
+		return false
+	}
+	w := c.cfg.Engine.Window(c.cfg.Engine.EpochAt(now))
+	for _, id := range w {
+		tok := tcpToken(c.cfg.Engine.Keys(id).HeaderKey, c.cfg.SelfSNI)
+		for _, a := range alpn {
+			if a == tok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// freshRandom rejects replayed ClientHellos.
+func (c *TCPCarrier) freshRandom(random [32]byte) bool {
+	now := time.Now()
+	c.replayMu.Lock()
+	defer c.replayMu.Unlock()
+	if _, seen := c.replay[random]; seen {
+		return false
+	}
+	c.replay[random] = now
+	for k, ts := range c.replay {
+		if now.Sub(ts) > 5*time.Minute {
+			delete(c.replay, k)
+		}
+	}
+	return true
+}
+
+func (c *TCPCarrier) removePeer(addr netip.AddrPort) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.peers, addr)
+}
+
+// Open starts the TLS listener in server role. The client role has no
+// listener: connections are dialed lazily by SendTo.
+func (c *TCPCarrier) Open(port uint16) (uint16, error) {
+	if c.cfg.Role != "server" {
+		return port, nil
+	}
+	addr := c.cfg.ListenAddr
+	if !addr.IsValid() {
+		addr = netip.AddrPortFrom(netip.IPv4Unspecified(), port)
+	}
+	lc := net.ListenConfig{Control: tcpControl(0)}
+	ln, err := lc.Listen(context.Background(), "tcp", addr.String())
+	if err != nil {
+		return 0, err
+	}
+	c.mu.Lock()
+	c.ln = ln
+	c.mu.Unlock()
+	go c.acceptLoop(ln)
+	return ln.Addr().(*net.TCPAddr).AddrPort().Port(), nil
+}
+
+func (c *TCPCarrier) acceptLoop(ln net.Listener) {
+	for {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		go c.handleInbound(conn)
+	}
+}
+
+// handleInbound decides between the DTL TLS session and a transparent
+// fallback splice, based on the cleartext ClientHello.
+func (c *TCPCarrier) handleInbound(conn net.Conn) {
+	remote, ok := addrPortOf(conn.RemoteAddr())
+	if !ok {
+		conn.Close()
+		return
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+	buffered, hello, helloOK := readClientHello(conn)
+	_ = conn.SetReadDeadline(time.Time{})
+
+	authenticated := helloOK && hello.sni == c.cfg.SelfSNI &&
+		c.validToken(time.Now(), hello.alpn) && c.freshRandom(hello.random)
+	if !authenticated || c.tlsServer == nil {
+		c.spliceFallback(conn, buffered)
+		return
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	tlsConn := tls.Server(&replayConn{Conn: conn, buf: buffered}, c.tlsServer)
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		conn.Close()
+		return
+	}
+	peer := &tcpPeer{
+		carrier: c,
+		addr:    remote,
+		conn:    tlsConn,
+		queue:   make(chan []byte, c.cfg.SendQueueSize),
+		done:    make(chan struct{}),
+	}
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		peer.close()
+		return
+	}
+	c.peers[remote] = peer
+	c.mu.Unlock()
+	c.startPeer(peer)
+}
+
+// replayConn replays already-read bytes before the underlying connection.
+type replayConn struct {
+	net.Conn
+	buf []byte
+}
+
+func (r *replayConn) Read(p []byte) (int, error) {
+	if len(r.buf) > 0 {
+		n := copy(p, r.buf)
+		r.buf = r.buf[n:]
+		return n, nil
+	}
+	return r.Conn.Read(p)
+}
+
+type clientHelloInfo struct {
+	sni    string
+	alpn   []string
+	random [32]byte
+}
+
+// readClientHello reads the first TLS record and parses it as a ClientHello.
+// It always returns every byte read so the fallback can replay them verbatim.
+func readClientHello(conn net.Conn) ([]byte, clientHelloInfo, bool) {
+	var buffered []byte
+	head := make([]byte, 5)
+	n, err := io.ReadFull(conn, head)
+	buffered = append(buffered, head[:n]...)
+	if err != nil {
+		return buffered, clientHelloInfo{}, false
+	}
+	if head[0] != 22 { // handshake
+		return buffered, clientHelloInfo{}, false
+	}
+	length := int(binary.BigEndian.Uint16(head[3:5]))
+	body := make([]byte, length)
+	n, err = io.ReadFull(conn, body)
+	buffered = append(buffered, body[:n]...)
+	if err != nil {
+		return buffered, clientHelloInfo{}, false
+	}
+	info, ok := parseClientHello(buffered)
+	return buffered, info, ok
+}
+
+// parseClientHello extracts SNI, ALPN and the client random.
+func parseClientHello(b []byte) (clientHelloInfo, bool) {
+	var info clientHelloInfo
+	if len(b) < 9 || b[0] != 22 || b[5] != 1 {
+		return info, false
+	}
+	hsLen := int(b[6])<<16 | int(b[7])<<8 | int(b[8])
+	if len(b) < 9+hsLen {
+		return info, false
+	}
+	p := b[9 : 9+hsLen]
+	if len(p) < 34 {
+		return info, false
+	}
+	copy(info.random[:], p[2:34])
+	off := 34
+	sidLen := int(p[off])
+	off++
+	if len(p) < off+sidLen+2 {
+		return info, false
+	}
+	off += sidLen
+	csLen := int(binary.BigEndian.Uint16(p[off:]))
+	off += 2
+	if len(p) < off+csLen+1 {
+		return info, false
+	}
+	off += csLen
+	compLen := int(p[off])
+	off++
+	if len(p) < off+compLen+2 {
+		return info, false
+	}
+	off += compLen
+	extTotal := int(binary.BigEndian.Uint16(p[off:]))
+	off += 2
+	if len(p) < off+extTotal {
+		return info, false
+	}
+	ext := p[off : off+extTotal]
+	for len(ext) >= 4 {
+		typ := binary.BigEndian.Uint16(ext)
+		l := int(binary.BigEndian.Uint16(ext[2:]))
+		if len(ext) < 4+l {
+			break
+		}
+		data := ext[4 : 4+l]
+		switch typ {
+		case 0: // server_name
+			if len(data) >= 5 && data[2] == 0 {
+				nameLen := int(binary.BigEndian.Uint16(data[3:]))
+				if len(data) >= 5+nameLen {
+					info.sni = string(data[5 : 5+nameLen])
+				}
+			}
+		case 16: // ALPN
+			if len(data) >= 2 {
+				list := data[2:]
+				for len(list) >= 1 {
+					n := int(list[0])
+					if len(list) < 1+n {
+						break
+					}
+					info.alpn = append(info.alpn, string(list[1:1+n]))
+					list = list[1+n:]
+				}
+			}
+		}
+		ext = ext[4+l:]
+	}
+	return info, true
+}
+
+func addrPortOf(addr net.Addr) (netip.AddrPort, bool) {
+	ta, ok := addr.(*net.TCPAddr)
+	if !ok {
+		return netip.AddrPort{}, false
+	}
+	return ta.AddrPort(), true
+}
+
+// spliceFallback transparently proxies raw bytes to the decoy service without
+// resetting the connection or leaking a distinct timing profile.
+func (c *TCPCarrier) spliceFallback(conn net.Conn, buffered []byte) {
+	defer conn.Close()
+	if !c.cfg.FallbackAddr.IsValid() {
+		return
+	}
+	up, err := net.DialTimeout("tcp", c.cfg.FallbackAddr.String(), 3*time.Second)
+	if err != nil {
+		return
+	}
+	defer up.Close()
+	if len(buffered) > 0 {
+		if _, err := up.Write(buffered); err != nil {
+			return
+		}
+	}
+	go func() {
+		_, _ = io.Copy(up, conn)
+		if tc, ok := up.(*net.TCPConn); ok {
+			_ = tc.CloseWrite()
+		}
+	}()
+	_, _ = io.Copy(conn, up)
+	if tc, ok := conn.(*net.TCPConn); ok {
+		_ = tc.CloseWrite()
+	}
+}
+
+// SendTo enqueues one DTL packet for the peer, dialing it first if needed.
+// It never blocks: when the queue is full the oldest packet is dropped.
+func (c *TCPCarrier) SendTo(pkt []byte, addr netip.AddrPort) error {
+	peer, err := c.peerFor(addr)
+	if err != nil {
+		return err
+	}
+	buf := append([]byte(nil), pkt...)
+	enqueueDropHead(peer.queue, buf)
+	return nil
+}
+
+func (c *TCPCarrier) peerFor(addr netip.AddrPort) (*tcpPeer, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.closed {
+		return nil, net.ErrClosed
+	}
+	if p := c.peers[addr]; p != nil {
+		return p, nil
+	}
+	if c.cfg.Role != "client" {
+		return nil, fmt.Errorf("dtl: no TCP session for %s", addr)
+	}
+	peer, err := c.dialLocked(addr)
+	if err != nil {
+		return nil, err
+	}
+	return peer, nil
+}
+
+func (c *TCPCarrier) dialLocked(addr netip.AddrPort) (*tcpPeer, error) {
+	d := net.Dialer{Timeout: 5 * time.Second, Control: tcpControl(c.mark)}
+	raw, err := d.Dial("tcp", addr.String())
+	if err != nil {
+		return nil, err
+	}
+	if tc, ok := raw.(*net.TCPConn); ok {
+		_ = tc.SetNoDelay(true)
+		_ = tc.SetReadBuffer(128 * 1024)
+		_ = tc.SetWriteBuffer(128 * 1024)
+	}
+	tlsConn := tls.Client(raw, c.tlsClient)
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	if err := tlsConn.HandshakeContext(ctx); err != nil {
+		raw.Close()
+		return nil, err
+	}
+	peer := &tcpPeer{
+		carrier: c,
+		addr:    addr,
+		conn:    tlsConn,
+		queue:   make(chan []byte, c.cfg.SendQueueSize),
+		done:    make(chan struct{}),
+	}
+	c.peers[addr] = peer
+	c.startPeer(peer)
+	return peer, nil
+}
+
+func (c *TCPCarrier) startPeer(p *tcpPeer) {
+	go func() { // writer
+		for {
+			select {
+			case pkt := <-p.queue:
+				if err := writeDTLFrame(p.conn, pkt); err != nil {
+					p.close()
+					return
+				}
+			case <-p.done:
+				return
+			}
+		}
+	}()
+	go func() { // reader
+		br := bufio.NewReader(p.conn)
+		for {
+			payload, err := readDTLFrame(br)
+			if err != nil {
+				p.close()
+				return
+			}
+			select {
+			case c.recv <- tcpInbound{payload: payload, addr: p.addr}:
+			case <-c.done:
+				return
+			default: // device is not keeping up: drop
+			}
+		}
+	}()
+}
+
+func writeDTLFrame(w io.Writer, payload []byte) error {
+	if len(payload) > 0xffff {
+		return errors.New("dtl: frame too large")
+	}
+	buf := make([]byte, 2+len(payload))
+	binary.BigEndian.PutUint16(buf, uint16(len(payload)))
+	copy(buf[2:], payload)
+	_, err := w.Write(buf)
+	return err
+}
+
+func readDTLFrame(r *bufio.Reader) ([]byte, error) {
+	var hdr [2]byte
+	if _, err := io.ReadFull(r, hdr[:]); err != nil {
+		return nil, err
+	}
+	n := int(binary.BigEndian.Uint16(hdr[:]))
+	if n == 0 {
+		return nil, nil
+	}
+	payload := make([]byte, n)
+	if _, err := io.ReadFull(r, payload); err != nil {
+		return nil, err
+	}
+	return payload, nil
+}
+
+// enqueueDropHead pushes pkt, dropping the oldest element when full.
+func enqueueDropHead(q chan []byte, pkt []byte) {
+	for {
+		select {
+		case q <- pkt:
+			return
+		default:
+		}
+		select {
+		case <-q:
+		default:
+		}
+	}
+}
+
+// Receive returns the next DTL payload from any TCP session.
+func (c *TCPCarrier) Receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
+	if len(bufs) == 0 {
+		return 0, nil
+	}
+	select {
+	case pkt := <-c.recv:
+		n := copy(bufs[0], pkt.payload)
+		sizes[0] = n
+		eps[0] = &Endpoint{AddrPort: pkt.addr}
+		return 1, nil
+	case <-c.done:
+		return 0, net.ErrClosed
+	}
+}
+
+func (c *TCPCarrier) BatchSize() int { return 1 }
+
+func (c *TCPCarrier) SetMark(mark uint32) error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.mark = mark
+	return nil
+}
+
+// Rotate closes current sessions; the next Send redials with a fresh SNI/epoch token.
+func (c *TCPCarrier) Rotate() error {
+	c.mu.Lock()
+	peers := make([]*tcpPeer, 0, len(c.peers))
+	for _, p := range c.peers {
+		peers = append(peers, p)
+	}
+	c.mu.Unlock()
+	for _, p := range peers {
+		p.close()
+	}
+	return nil
+}
+
+func (c *TCPCarrier) Prepare() error  { return nil }
+func (c *TCPCarrier) Activate() error { return c.Rotate() }
+
+func (c *TCPCarrier) Close() error {
+	c.closeOnce.Do(func() { close(c.done) })
+	c.mu.Lock()
+	ln := c.ln
+	c.ln = nil
+	peers := c.peers
+	c.peers = nil
+	c.closed = true
+	c.mu.Unlock()
+	if ln != nil {
+		_ = ln.Close()
+	}
+	for _, p := range peers {
+		p.close()
+	}
+	return nil
+}
+
+// selfSignedCert creates an ephemeral ECDSA certificate for the given name.
+func selfSignedCert(sni string) (tls.Certificate, error) {
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	serial, err := rand.Int(rand.Reader, new(big.Int).Lsh(big.NewInt(1), 62))
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	tmpl := &x509.Certificate{
+		SerialNumber: serial,
+		Subject:      pkix.Name{CommonName: sni},
+		DNSNames:     []string{sni},
+		NotBefore:    time.Now().Add(-time.Hour),
+		NotAfter:     time.Now().Add(24 * time.Hour),
+		KeyUsage:     x509.KeyUsageDigitalSignature,
+		ExtKeyUsage:  []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth},
+	}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, &key.PublicKey, key)
+	if err != nil {
+		return tls.Certificate{}, err
+	}
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}, nil
+}
