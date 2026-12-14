@@ -1,6 +1,7 @@
 package ephemeral
 
 import (
+	"fmt"
 	"net"
 	"net/netip"
 	"path/filepath"
@@ -15,8 +16,9 @@ type fakeUAPI struct {
 	path string
 	ln   net.Listener
 
-	mu   sync.Mutex
-	sets []string
+	mu      sync.Mutex
+	sets    []string
+	private string
 }
 
 func newFakeUAPI(t *testing.T) *fakeUAPI {
@@ -48,7 +50,17 @@ func newFakeUAPI(t *testing.T) *fakeUAPI {
 				}
 				f.mu.Lock()
 				f.sets = append(f.sets, req.String())
+				private := f.private
 				f.mu.Unlock()
+				if strings.HasPrefix(req.String(), "get=1") {
+					_, _ = fmt.Fprintf(c, "private_key=%s\nerrno=0\n\n", private)
+					return
+				}
+				if line := strings.TrimSuffix(strings.TrimPrefix(req.String(), "set=1\n"), "\n\n"); strings.HasPrefix(line, "private_key=") {
+					f.mu.Lock()
+					f.private = strings.TrimPrefix(line, "private_key=")
+					f.mu.Unlock()
+				}
 				_, _ = c.Write([]byte("errno=0\n\n"))
 			}(c)
 		}
@@ -173,5 +185,32 @@ func TestManagerUAPIError(t *testing.T) {
 	defer m.Close()
 	if _, err := m.Allocate(); err == nil {
 		t.Fatal("allocation succeeded without a UAPI socket")
+	}
+}
+
+func TestSwitchPrivateKey(t *testing.T) {
+	uapi := newFakeUAPI(t)
+	uapi.mu.Lock()
+	uapi.private = "aaaa"
+	uapi.mu.Unlock()
+
+	restore, err := SwitchPrivateKey(uapi.path, "bbbb")
+	if err != nil {
+		t.Fatal(err)
+	}
+	uapi.mu.Lock()
+	got := uapi.private
+	uapi.mu.Unlock()
+	if got != "bbbb" {
+		t.Fatalf("private key = %q, want bbbb", got)
+	}
+	if err := restore(); err != nil {
+		t.Fatal(err)
+	}
+	uapi.mu.Lock()
+	got = uapi.private
+	uapi.mu.Unlock()
+	if got != "aaaa" {
+		t.Fatalf("restored private key = %q, want aaaa", got)
 	}
 }
