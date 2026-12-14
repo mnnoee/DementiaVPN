@@ -31,11 +31,14 @@ import (
 // TCPFallbackConfig is the [dtl.tcp_fallback] section: a TLS 1.3 carrier used
 // when UDP is blocked, with REALITY-style fallback for probes.
 type TCPFallbackConfig struct {
-	Enabled       bool
-	Force         bool
-	SelfSNI       string
-	ListenAddr    netip.AddrPort
+	Enabled    bool
+	Force      bool
+	SelfSNI    string
+	ListenAddr netip.AddrPort
+	// FallbackAddr is the local decoy TCP endpoint; FallbackUnix is a unix
+	// socket path ("unix:/run/nginx-decoy.sock") and wins when set.
 	FallbackAddr  netip.AddrPort
+	FallbackUnix  string
 	SendQueueSize int
 	// FailbackInterval and FailbackTimeout govern the soft UDP probe that
 	// runs while the client is on the TCP carrier.
@@ -52,6 +55,7 @@ type TCPCarrierConfig struct {
 	SelfSNI       string
 	ListenAddr    netip.AddrPort
 	FallbackAddr  netip.AddrPort
+	FallbackUnix  string
 	SendQueueSize int
 	// IdleTimeout closes a peer session that received nothing for this long.
 	// Zero means defaultTCPIdleTimeout.
@@ -374,7 +378,7 @@ func parseClientHello(b []byte) (clientHelloInfo, bool) {
 		return info, false
 	}
 	p := b[9 : 9+hsLen]
-	if len(p) < 34 {
+	if len(p) < 35 { // legacy version + random + session id length
 		return info, false
 	}
 	copy(info.random[:], p[2:34])
@@ -465,10 +469,18 @@ func (c *TCPCarrier) spliceFallback(conn net.Conn, buffered []byte) {
 		c.mu.Unlock()
 		conn.Close()
 	}()
-	if !c.cfg.FallbackAddr.IsValid() {
+	var (
+		up  net.Conn
+		err error
+	)
+	switch {
+	case c.cfg.FallbackUnix != "":
+		up, err = net.DialTimeout("unix", c.cfg.FallbackUnix, 3*time.Second)
+	case c.cfg.FallbackAddr.IsValid():
+		up, err = net.DialTimeout("tcp", c.cfg.FallbackAddr.String(), 3*time.Second)
+	default:
 		return
 	}
-	up, err := net.DialTimeout("tcp", c.cfg.FallbackAddr.String(), 3*time.Second)
 	if err != nil {
 		return
 	}

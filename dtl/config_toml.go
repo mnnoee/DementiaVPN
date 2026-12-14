@@ -232,11 +232,15 @@ func BindConfigFromTOML(path string) ([]byte, BindConfig, error) {
 		cfg.TCPFallback.ListenAddr = ap
 	}
 	if tf.FallbackAddr != "" {
-		ap, err := netip.ParseAddrPort(tf.FallbackAddr)
-		if err != nil {
-			return nil, BindConfig{}, fmt.Errorf("dtl: tcp_fallback.fallback_addr: %w", err)
+		if path, ok := strings.CutPrefix(tf.FallbackAddr, "unix:"); ok {
+			cfg.TCPFallback.FallbackUnix = path
+		} else {
+			ap, err := netip.ParseAddrPort(tf.FallbackAddr)
+			if err != nil {
+				return nil, BindConfig{}, fmt.Errorf("dtl: tcp_fallback.fallback_addr: %w", err)
+			}
+			cfg.TCPFallback.FallbackAddr = ap
 		}
-		cfg.TCPFallback.FallbackAddr = ap
 	}
 
 	if pf := tc.DTL.Padding.ProfilesFile; pf != "" {

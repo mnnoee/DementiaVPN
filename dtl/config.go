@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"os"
 	"sort"
+	"strings"
 	"time"
 )
 
@@ -140,7 +141,9 @@ func BindConfigFromFile(path string) ([]byte, BindConfig, error) {
 		}
 	}
 	if tf.FallbackAddr != "" {
-		if ap, err := netip.ParseAddrPort(tf.FallbackAddr); err == nil {
+		if path, ok := strings.CutPrefix(tf.FallbackAddr, "unix:"); ok {
+			cfg.TCPFallback.FallbackUnix = path
+		} else if ap, err := netip.ParseAddrPort(tf.FallbackAddr); err == nil {
 			cfg.TCPFallback.FallbackAddr = ap
 		}
 	}

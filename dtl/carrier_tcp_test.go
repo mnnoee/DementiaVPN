@@ -177,6 +177,77 @@ func TestTCPFramePaddingRoundTrip(t *testing.T) {
 	}
 }
 
+// TestParseClientHelloShort is the regression for the fuzz finding: a
+// handshake body of exactly 34 bytes has no session-id length byte.
+func TestParseClientHelloShort(t *testing.T) {
+	msg := []byte{22, 3, 1, 0, 0x22, 1, 0, 0, 0x22}
+	msg = append(msg, make([]byte, 34)...)
+	if _, ok := parseClientHello(msg); ok {
+		t.Fatal("34-byte ClientHello accepted")
+	}
+}
+
+func TestTCPCarrierFallbackUnix(t *testing.T) {
+	sock := t.TempDir() + "/decoy.sock"
+	decoy, err := net.Listen("unix", sock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer decoy.Close()
+	go func() {
+		for {
+			c, err := decoy.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = c.Write([]byte("UNIX-BANNER\n"))
+				buf := make([]byte, 1024)
+				for {
+					n, err := c.Read(buf)
+					if n > 0 {
+						_, _ = c.Write(buf[:n])
+					}
+					if err != nil {
+						return
+					}
+				}
+			}(c)
+		}
+	}()
+
+	srv := NewTCPCarrier(TCPCarrierConfig{
+		Role:         "server",
+		SelfSNI:      "vpn.test.lab",
+		FallbackUnix: sock,
+		Engine:       newTCPEngine(),
+	})
+	port, err := srv.Open(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	raw, err := net.Dial("tcp", fmt.Sprintf("127.0.0.1:%d", port))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer raw.Close()
+	_ = raw.SetDeadline(time.Now().Add(5 * time.Second))
+	if _, err := raw.Write([]byte("GET / HTTP/1.0\r\nHost: vpn.test.lab\r\n\r\n")); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 512)
+	n, err := raw.Read(buf)
+	if err != nil {
+		t.Fatalf("probe was not spliced to the unix fallback: %v", err)
+	}
+	if !strings.HasPrefix(string(buf[:n]), "UNIX-BANNER") {
+		t.Fatalf("unexpected fallback response %q", buf[:n])
+	}
+}
+
 func TestEnqueueDropHead(t *testing.T) {
 	q := make(chan []byte, 2)
 	enqueueDropHead(q, []byte("a"))
