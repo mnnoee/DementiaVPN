@@ -46,6 +46,10 @@ type TCPFallbackConfig struct {
 	FailbackTimeout  time.Duration
 	// IdleTimeout reaps silent TCP peer sessions on the server.
 	IdleTimeout time.Duration
+	// RemoteAddr overrides the TCP dial target on the client (multi-IP:
+	// UDP may live on one server address and TCP on another). Empty means
+	// the WireGuard endpoint.
+	RemoteAddr netip.AddrPort
 }
 
 // TCPCarrierConfig configures a TCPCarrier.
@@ -62,6 +66,8 @@ type TCPCarrierConfig struct {
 	IdleTimeout time.Duration
 	// OnPeerClose is called after a peer session is removed (routing hints).
 	OnPeerClose func(netip.AddrPort)
+	// DialAddr overrides the client's TCP dial target (multi-IP).
+	DialAddr netip.AddrPort
 	// Engine derives the per-epoch ClientHello authentication token.
 	Engine *EpochEngine
 }
@@ -544,6 +550,11 @@ func (c *TCPCarrier) peerFor(addr netip.AddrPort) (*tcpPeer, error) {
 func (c *TCPCarrier) dialLocked(addr netip.AddrPort) (*tcpPeer, error) {
 	if c.session == nil {
 		return nil, net.ErrClosed
+	}
+	// Multi-IP: the client may be told to reach the TCP carrier on a
+	// different server address than the UDP endpoint.
+	if c.cfg.Role == "client" && c.cfg.DialAddr.IsValid() {
+		addr = c.cfg.DialAddr
 	}
 	session := c.session
 	d := net.Dialer{Timeout: 5 * time.Second, Control: tcpControl(c.mark)}

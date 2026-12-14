@@ -60,6 +60,7 @@ enabled = true
 force = true
 self_sni = "vpn.my-domain.tld"
 listen_addr = "10.200.0.1:443"
+remote_addr = "10.20.2.11:443"
 fallback_addr = "unix:/run/nginx-decoy.sock"
 send_queue_size = 32
 failback_interval = "1s"
@@ -134,6 +135,9 @@ idle_timeout = "60s"
 	}
 	if cfg.TCPFallback.ListenAddr.String() != "10.200.0.1:443" {
 		t.Fatalf("unexpected tcp listen address: %+v", cfg.TCPFallback)
+	}
+	if cfg.TCPFallback.RemoteAddr.String() != "10.20.2.11:443" {
+		t.Fatalf("unexpected tcp remote address: %+v", cfg.TCPFallback)
 	}
 	if cfg.TCPFallback.SendQueueSize != 32 {
 		t.Fatalf("unexpected send queue size: %d", cfg.TCPFallback.SendQueueSize)

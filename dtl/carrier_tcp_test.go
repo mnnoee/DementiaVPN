@@ -87,6 +87,41 @@ func TestTCPCarrierExchange(t *testing.T) {
 	}
 }
 
+func TestTCPCarrierDialAddrOverride(t *testing.T) {
+	// Multi-IP: the UDP endpoint and the TCP carrier can live on different
+	// server addresses. SendTo receives the UDP endpoint, but the client
+	// must dial DialAddr.
+	engine := newTCPEngine()
+	srv := NewTCPCarrier(TCPCarrierConfig{
+		Role: "server", SelfSNI: "vpn.test.lab", SendQueueSize: 8, Engine: engine,
+	})
+	port, err := srv.Open(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	cli := NewTCPCarrier(TCPCarrierConfig{
+		Role: "client", SelfSNI: "vpn.test.lab", SendQueueSize: 8, Engine: engine,
+		DialAddr: netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port),
+	})
+	if _, err := cli.Open(0); err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	// The address handed to SendTo is deliberately unreachable: only the
+	// DialAddr override can make this succeed.
+	udpEndpoint := netip.MustParseAddrPort("127.0.0.2:1")
+	if err := cli.SendTo([]byte("hello multi-ip"), udpEndpoint); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := receiveTCP(t, srv)
+	if string(got) != "hello multi-ip" {
+		t.Fatalf("server received %q", got)
+	}
+}
+
 func TestTCPCarrierFallback(t *testing.T) {
 	// Decoy HTTPS-like service: greets and echoes.
 	decoy, err := net.Listen("tcp", "127.0.0.1:0")

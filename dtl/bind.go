@@ -205,6 +205,7 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 				SendQueueSize: cfg.TCPFallback.SendQueueSize,
 				IdleTimeout:   cfg.TCPFallback.IdleTimeout,
 				Engine:        engine,
+				DialAddr:      cfg.TCPFallback.RemoteAddr,
 			})
 		case cfg.TCPFallback.Enabled && cfg.TCPFallback.ListenAddr.IsValid():
 			// Server in dual-listen mode: UDP stays up while the TLS
@@ -219,6 +220,7 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 				SendQueueSize: cfg.TCPFallback.SendQueueSize,
 				IdleTimeout:   cfg.TCPFallback.IdleTimeout,
 				Engine:        engine,
+				DialAddr:      cfg.TCPFallback.RemoteAddr,
 			})
 			dual := newDualCarrier(newUDP(), tcp)
 			tcp.cfg.OnPeerClose = dual.dropRoute

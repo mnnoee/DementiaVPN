@@ -70,6 +70,7 @@ type TomlConfig struct {
 			Force            bool   `toml:"force"`
 			SelfSNI          string `toml:"self_sni"`
 			ListenAddr       string `toml:"listen_addr"`
+			RemoteAddr       string `toml:"remote_addr"`
 			FallbackAddr     string `toml:"fallback_addr"`
 			SendQueueSize    int    `toml:"send_queue_size"`
 			FailbackInterval string `toml:"failback_interval"`
@@ -235,6 +236,13 @@ func BindConfigFromTOML(path string) ([]byte, BindConfig, error) {
 			return nil, BindConfig{}, fmt.Errorf("dtl: tcp_fallback.listen_addr: %w", err)
 		}
 		cfg.TCPFallback.ListenAddr = ap
+	}
+	if tf.RemoteAddr != "" {
+		ap, err := netip.ParseAddrPort(tf.RemoteAddr)
+		if err != nil {
+			return nil, BindConfig{}, fmt.Errorf("dtl: tcp_fallback.remote_addr: %w", err)
+		}
+		cfg.TCPFallback.RemoteAddr = ap
 	}
 	if tf.FallbackAddr != "" {
 		if path, ok := strings.CutPrefix(tf.FallbackAddr, "unix:"); ok {
