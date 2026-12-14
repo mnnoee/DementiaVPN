@@ -7,11 +7,9 @@ import (
 	"time"
 )
 
-// startChaos launches the background decoy sender when enabled.
-func (b *Bind) startChaos() {
-	if !b.cfg.ChaosTraffic {
-		return
-	}
+// startBackground launches the decoy sender (when enabled) and the stall
+// watchdog that rotates ports while the peer is silent.
+func (b *Bind) startBackground() {
 	b.chaosMu.Lock()
 	defer b.chaosMu.Unlock()
 	if b.chaosDone != nil {
@@ -22,13 +20,13 @@ func (b *Bind) startChaos() {
 	b.chaosWG.Add(1)
 	go func() {
 		defer b.chaosWG.Done()
-		b.runChaos(done)
+		b.runBackground(done)
 	}()
 }
 
-// stopChaos terminates the background sender and waits for it. It must be
-// called without holding b.mu, because the goroutine may need it.
-func (b *Bind) stopChaos() {
+// stopBackground terminates the background loop and waits for it. It must be
+// called without holding b.mu, because the loop may need it.
+func (b *Bind) stopBackground() {
 	b.chaosMu.Lock()
 	done := b.chaosDone
 	b.chaosDone = nil
@@ -39,27 +37,34 @@ func (b *Bind) stopChaos() {
 	}
 }
 
-// runChaos emits decoy packets on a lognormal schedule while the tunnel is
-// idle, breaking the metronomic keepalive rhythm.
-func (b *Bind) runChaos(done <-chan struct{}) {
+// runBackground combines the lognormal decoy schedule with a stall watchdog.
+func (b *Bind) runBackground(done <-chan struct{}) {
 	rng := mrand.New(mrand.NewSource(time.Now().UnixNano()))
+	var decoyC <-chan time.Time
+	var decoyTimer *time.Timer
+	if b.cfg.ChaosTraffic {
+		decoyTimer = time.NewTimer(b.chaosInterval(rng))
+		decoyC = decoyTimer.C
+	}
+	watchdog := time.NewTicker(50 * time.Millisecond)
+	defer watchdog.Stop()
 	for {
-		wait := b.chaosInterval(rng)
-		timer := time.NewTimer(wait)
 		select {
-		case <-timer.C:
 		case <-done:
-			timer.Stop()
+			if decoyTimer != nil {
+				decoyTimer.Stop()
+			}
 			return
+		case <-watchdog.C:
+			b.maybeRotate(b.cache.currentKeys(time.Now()))
+		case <-decoyC:
+			if !b.isRecentlyActive(b.chaosInterval(rng)) {
+				if ep := b.lastPeer.Load(); ep != nil {
+					_ = b.sendDecoy(ep)
+				}
+			}
+			decoyTimer.Reset(b.chaosInterval(rng))
 		}
-		if b.isRecentlyActive(wait) {
-			continue
-		}
-		ep := b.lastPeer.Load()
-		if ep == nil {
-			continue
-		}
-		_ = b.sendDecoy(ep)
 	}
 }
 

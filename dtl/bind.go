@@ -82,6 +82,7 @@ type Bind struct {
 	recvMark      atomic.Int64
 	sentSinceMark atomic.Uint64
 	portOverride  atomic.Uint64
+	lastRotate    atomic.Int64
 	rotating      atomic.Bool
 
 	chaosMu   sync.Mutex
@@ -179,14 +180,14 @@ func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	} else {
 		b.udp = udp
 	}
-	b.startChaos()
+	b.startBackground()
 	actual := udp.LocalAddr().(*net.UDPAddr).Port
 	return []conn.ReceiveFunc{b.receive}, uint16(actual), nil
 }
 
 // Close closes the UDP socket.
 func (b *Bind) Close() error {
-	b.stopChaos()
+	b.stopBackground()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	var err error
@@ -354,23 +355,31 @@ func (b *Bind) currentPortOverride(epoch uint64) (uint16, bool) {
 }
 
 // maybeRotate detects a silent peer while we keep sending and forces a fresh
-// source/destination port pair, mimicking a client restarting its session.
+// source/destination port pair. It keeps rotating at the stall timeout rate
+// until an authenticated packet arrives again, so TCP always finds a working
+// path when it retransmits.
 func (b *Bind) maybeRotate(keys EpochKeys) {
 	last := b.recvMark.Load()
 	if last == 0 {
 		// No authenticated packet has ever arrived; nothing to compare to.
 		return
 	}
-	if time.Since(time.Unix(0, last)) < time.Duration(b.cfg.StallTimeoutMS)*time.Millisecond {
+	timeout := time.Duration(b.cfg.StallTimeoutMS) * time.Millisecond
+	if time.Since(time.Unix(0, last)) < timeout {
 		return
 	}
 	if b.sentSinceMark.Load() < uint64(b.cfg.StallBytes) {
+		return
+	}
+	now := time.Now().UnixNano()
+	if now-b.lastRotate.Load() < int64(timeout) {
 		return
 	}
 	if !b.rotating.CompareAndSwap(false, true) {
 		return
 	}
 	defer b.rotating.Store(false)
+	b.lastRotate.Store(now)
 
 	if b.cfg.PortHopping {
 		var rnd [2]byte
@@ -384,8 +393,6 @@ func (b *Bind) maybeRotate(keys EpochKeys) {
 	if b.cfg.SourcePortHopping {
 		b.rotateSourcePort()
 	}
-	b.recvMark.Store(time.Now().UnixNano())
-	b.sentSinceMark.Store(0)
 }
 
 // seal wraps a WireGuard payload into an outer mimic header, an encrypted
