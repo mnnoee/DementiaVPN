@@ -180,14 +180,16 @@ func vxlanDisguise() *templateDisguise {
 	h := make([]byte, 22)
 	h[0] = 0x08               // VXLAN flag: I
 	h[8] = 0x02               // inner dst MAC: locally administered, unicast
+	h[14] = 0x02              // inner src MAC: locally administered, unicast
 	h[20], h[21] = 0x08, 0x00 // inner EtherType: IPv4
 	return &templateDisguise{
 		name:       "vxlan",
 		header:     h,
-		mutable:    []Region{{Offset: 4, Length: 3}, {Offset: 9, Length: 9}},
+		mutable:    []Region{{Offset: 4, Length: 3}, {Offset: 9, Length: 5}, {Offset: 15, Length: 5}},
 		probeReply: append([]byte(nil), h...),
 		portLo:     4789,
 		portHi:     4789,
+		portMode:   PortModeCanonical,
 	}
 }
 
@@ -195,11 +197,12 @@ func geneveDisguise() *templateDisguise {
 	h := make([]byte, 22)
 	binary.BigEndian.PutUint16(h[2:4], 0x6558) // transparent Ethernet bridging
 	h[8] = 0x02                                // inner dst MAC: locally administered, unicast
+	h[14] = 0x02                               // inner src MAC: locally administered, unicast
 	h[20], h[21] = 0x08, 0x00                  // inner EtherType: IPv4
 	return &templateDisguise{
 		name:       "geneve",
 		header:     h,
-		mutable:    []Region{{Offset: 4, Length: 3}, {Offset: 9, Length: 9}},
+		mutable:    []Region{{Offset: 4, Length: 3}, {Offset: 9, Length: 5}, {Offset: 15, Length: 5}},
 		probeReply: append([]byte(nil), h...),
 		portLo:     6081,
 		portHi:     6081,
@@ -238,9 +241,13 @@ func utpDisguise() *templateDisguise {
 }
 
 func raknetDisguise() *templateDisguise {
-	h := make([]byte, 17)
-	h[0] = 0x84 // Open Connection Request 1
+	// Open Connection Request 1: id 0x05, 16-byte magic, protocol version.
+	// nDPI's raknet.c requires payload[0] == 0x05, length >= 18 and
+	// payload[17] <= 10.
+	h := make([]byte, 18)
+	h[0] = 0x05
 	copy(h[1:], []byte{0x00, 0xff, 0xff, 0x00, 0xfe, 0xfe, 0xfe, 0xfe, 0xfd, 0xfd, 0xfd, 0xfd, 0x12, 0x34, 0x56, 0x78})
+	h[17] = 0x0a // protocol version 10
 	return &templateDisguise{
 		name:       "raknet",
 		header:     h,
