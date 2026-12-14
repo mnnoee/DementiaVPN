@@ -103,14 +103,15 @@ type Bind struct {
 	lastSend      atomic.Int64
 	lastPeer      atomic.Pointer[Endpoint]
 
-	recvMark         atomic.Int64
-	sentSinceMark    atomic.Uint64
-	portOverride     atomic.Uint64
-	lastRotate       atomic.Int64
-	bytesOnPair      atomic.Uint64
-	lastBudgetRotate atomic.Int64
-	rotating         atomic.Bool
-	metrics          linkMetrics
+	recvMark           atomic.Int64
+	sentSinceMark      atomic.Uint64
+	rotationsWithoutRx atomic.Int32
+	portOverride       atomic.Uint64
+	lastRotate         atomic.Int64
+	bytesOnPair        atomic.Uint64
+	lastBudgetRotate   atomic.Int64
+	rotating           atomic.Bool
+	metrics            linkMetrics
 
 	chaosMu   sync.Mutex
 	chaosDone chan struct{}
@@ -207,13 +208,18 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 		}
 	}
 	if b.cfg.Hopping.Mode == "" {
+		bytesMin, bytesMax := 10240, 12288
+		if cfg.ByteBudget > 0 {
+			// Backward compatibility with the old byte_budget field.
+			bytesMin, bytesMax = cfg.ByteBudget, cfg.ByteBudget
+		}
 		b.cfg.Hopping = HoppingSchedule{
 			Mode:        HoppingHybrid,
 			Selection:   SelectEpochDeterministic,
 			IntervalMin: 5 * time.Second,
 			IntervalMax: 20 * time.Second,
-			BytesMin:    10240,
-			BytesMax:    12288,
+			BytesMin:    bytesMin,
+			BytesMax:    bytesMax,
 		}
 	}
 	b.ports = b.cfg.Ports
@@ -373,6 +379,7 @@ func (b *Bind) noteEpoch(id uint64) bool {
 func (b *Bind) markReceived() {
 	b.recvMark.Store(time.Now().UnixNano())
 	b.sentSinceMark.Store(0)
+	b.rotationsWithoutRx.Store(0)
 }
 
 // markPairRotated prepares the next send for a fresh 5-tuple: a session init
@@ -443,6 +450,12 @@ func (b *Bind) maybeRotate(keys EpochKeys) {
 	if now-b.lastRotate.Load() < int64(timeout) {
 		return
 	}
+	// One-way flows (media, RTP) never receive anything. After a couple of
+	// blind rotations stop churning sockets until the epoch changes or the
+	// peer speaks again: otherwise every 5-tuple lives for ~2 packets.
+	if b.rotationsWithoutRx.Load() >= 2 {
+		return
+	}
 	b.rotateAndSwitch(keys)
 }
 
@@ -462,6 +475,7 @@ func (b *Bind) rotateAndSwitch(keys EpochKeys) bool {
 	b.switchPersonality()
 	b.metrics.reset()
 	b.planner.reset(time.Now(), 0)
+	b.rotationsWithoutRx.Add(1)
 	return true
 }
 

@@ -460,6 +460,36 @@ func TestSocketGraceKeepsOldSocket(t *testing.T) {
 	}
 }
 
+func TestStallRotationCap(t *testing.T) {
+	cfg := testBindConfig()
+	cfg.PortHopping = true
+	cfg.SourcePortHopping = true
+	cfg.Epoch.BasePort = 20000
+	cfg.Epoch.PortSpan = 100
+	cfg.StallTimeoutMS = 1000
+	cfg.StallBytes = 1024
+	a := NewBind(testSecret(), cfg)
+	openTestBind(t, a)
+	keys := a.cache.currentKeys(time.Now())
+
+	a.recvMark.Store(time.Now().Add(-2 * time.Second).UnixNano())
+	a.sentSinceMark.Store(4096)
+	a.lastRotate.Store(0)
+	a.rotationsWithoutRx.Store(2)
+	a.maybeRotate(keys)
+	if a.lastRotate.Load() != 0 {
+		t.Fatal("rotated after two silent rotations")
+	}
+
+	a.markReceived()
+	a.recvMark.Store(time.Now().Add(-2 * time.Second).UnixNano())
+	a.sentSinceMark.Store(4096)
+	a.maybeRotate(keys)
+	if a.lastRotate.Load() == 0 {
+		t.Fatal("did not rotate after a receive reset the counter")
+	}
+}
+
 func TestStallRotation(t *testing.T) {
 	cfg := testBindConfig()
 	cfg.PortHopping = true
