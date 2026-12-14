@@ -111,6 +111,7 @@ func (b *Bind) rotateLocked(h *hopper) (*net.UDPConn, error) {
 	h.sockets[c] = gen
 	h.current = c
 	b.startReader(c, h)
+	b.markPairRotated()
 	for old, oldGen := range h.sockets {
 		if old != c && oldGen+1 < gen {
 			old.Close()

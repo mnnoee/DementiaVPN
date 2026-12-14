@@ -57,7 +57,7 @@ func TestChaosTrafficSendsDecoys(t *testing.T) {
 	if err := a.Send([][]byte{payload}, endpointFor(t, b, portB)); err != nil {
 		t.Fatal(err)
 	}
-	if got, ok := receiveOne(t, b.receive); !ok || !bytes.Equal(got, payload) {
+	if got := receivePayload(t, b.receive); !bytes.Equal(got, payload) {
 		t.Fatal("prime packet lost")
 	}
 

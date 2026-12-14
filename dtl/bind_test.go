@@ -46,6 +46,33 @@ func receiveOne(t *testing.T, fn conn.ReceiveFunc) ([]byte, bool) {
 	return append([]byte(nil), buf[:sizes[0]]...), true
 }
 
+// receivePayload skips decoy packets (zero size) until real data arrives.
+func receivePayload(t *testing.T, fn conn.ReceiveFunc) []byte {
+	t.Helper()
+	payload, _ := receivePayloadFrom(t, fn)
+	return payload
+}
+
+// receivePayloadFrom also returns the endpoint of the sender.
+func receivePayloadFrom(t *testing.T, fn conn.ReceiveFunc) ([]byte, conn.Endpoint) {
+	t.Helper()
+	for i := 0; i < 16; i++ {
+		buf := make([]byte, 2048)
+		sizes := []int{0}
+		eps := []conn.Endpoint{nil}
+		n, err := fn([][]byte{buf}, sizes, eps)
+		if err != nil {
+			t.Fatalf("receive: %v", err)
+		}
+		if n != 1 || sizes[0] == 0 {
+			continue
+		}
+		return append([]byte(nil), buf[:sizes[0]]...), eps[0]
+	}
+	t.Fatal("no payload packet received")
+	return nil, nil
+}
+
 func endpointFor(t *testing.T, b *Bind, port uint16) conn.Endpoint {
 	t.Helper()
 	ep, err := b.ParseEndpoint(fmt.Sprintf("127.0.0.1:%d", port))
@@ -72,10 +99,7 @@ func TestBindLoopback(t *testing.T) {
 		if err := a.Send([][]byte{payload}, ep); err != nil {
 			t.Fatalf("send %d bytes: %v", size, err)
 		}
-		got, ok := receiveOne(t, b.receive)
-		if !ok {
-			t.Fatalf("receive %d bytes: packet rejected", size)
-		}
+		got := receivePayload(t, b.receive)
 		if !bytes.Equal(got, payload) {
 			t.Fatalf("receive %d bytes: payload mismatch (%d bytes)", size, len(got))
 		}
@@ -105,11 +129,11 @@ func TestBindReplay(t *testing.T) {
 
 	keys := a.engine.Keys(a.engine.EpochAt(time.Now()))
 	payload := []byte("replay me")
-	first, err := a.seal(keys, 7, FlagData, payload)
+	first, err := a.seal(keys, 7, FlagData, payload, false)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second, err := a.seal(keys, 7, FlagData, payload)
+	second, err := a.seal(keys, 7, FlagData, payload, false)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -148,8 +172,8 @@ func TestBindPortHopping(t *testing.T) {
 	if err := a.Send([][]byte{payload}, wrong); err != nil {
 		t.Fatal(err)
 	}
-	got, ok := receiveOne(t, b.receive)
-	if !ok || !bytes.Equal(got, payload) {
+	got := receivePayload(t, b.receive)
+	if !bytes.Equal(got, payload) {
 		t.Fatal("packet did not arrive through the hopped port")
 	}
 }
@@ -169,14 +193,14 @@ func TestBindMTUGuard(t *testing.T) {
 func TestSealPacketBounds(t *testing.T) {
 	a := NewBind(testSecret(), testBindConfig())
 	keys := a.engine.Keys(a.engine.EpochAt(time.Now()))
-	pkt, err := a.seal(keys, 1, FlagData, make([]byte, 1000))
+	pkt, err := a.seal(keys, 1, FlagData, make([]byte, 1000), false)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(pkt) > MaxUDPPayload {
 		t.Fatalf("sealed packet %d bytes exceeds %d", len(pkt), MaxUDPPayload)
 	}
-	if len(pkt) < 1000+MinOuterHeader+HeaderSize {
+	if len(pkt) < 1000+HeaderSize {
 		t.Fatalf("sealed packet %d bytes is too short", len(pkt))
 	}
 }
@@ -228,8 +252,8 @@ func TestProbeDefense(t *testing.T) {
 		t.Fatal("server did not answer the active probe")
 	}
 	valid := false
-	for i := range srv.cfg.Templates {
-		if len(reply) == len(srv.cfg.Templates[i].ProbeReply) {
+	for _, d := range srv.disguises {
+		if r := d.BuildProbeReply(garbage); len(r) > 0 && len(reply) == len(r) {
 			valid = true
 			break
 		}
@@ -294,6 +318,7 @@ func TestDecoyBurstBeforeHandshake(t *testing.T) {
 	a := NewBind(testSecret(), cfg)
 	b := NewBind(testSecret(), testBindConfig())
 	openTestBind(t, a)
+	a.initPending.Store(false)
 	portB := openTestBind(t, b)
 	ep := endpointFor(t, b, portB)
 
@@ -343,24 +368,18 @@ func TestSourcePortHoppingRoundTrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	buf := make([]byte, 2048)
-	sizes := []int{0}
-	eps := []conn.Endpoint{nil}
-	n, err := b.receive([][]byte{buf}, sizes, eps)
-	if err != nil || n != 1 {
-		t.Fatalf("receive: n=%d err=%v", n, err)
-	}
-	if !bytes.Equal(buf[:sizes[0]], payload) {
+	got, src := receivePayloadFrom(t, b.receive)
+	if !bytes.Equal(got, payload) {
 		t.Fatal("payload mismatch on the server side")
 	}
 
 	// The reply must arrive on the rotated source socket.
 	reply := []byte("reply back")
-	if err := b.Send([][]byte{reply}, eps[0]); err != nil {
+	if err := b.Send([][]byte{reply}, src); err != nil {
 		t.Fatal(err)
 	}
-	got, ok := receiveOne(t, a.receive)
-	if !ok || !bytes.Equal(got, reply) {
+	got = receivePayload(t, a.receive)
+	if !bytes.Equal(got, reply) {
 		t.Fatal("reply did not arrive through the hopped source port")
 	}
 }

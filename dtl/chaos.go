@@ -107,7 +107,7 @@ func (b *Bind) sendDecoy(ep *Endpoint) error {
 	if err != nil {
 		return err
 	}
-	pkt, err := b.seal(keys, b.seq.Add(1)-1, FlagDecoy, nil)
+	pkt, err := b.seal(keys, b.seq.Add(1)-1, FlagDecoy, nil, false)
 	if err != nil {
 		return err
 	}

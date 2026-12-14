@@ -24,11 +24,14 @@ type FileConfig struct {
 		BasePort uint16 `json:"base_port"`
 		PortSpan uint16 `json:"port_span"`
 	} `json:"port_hopping"`
-	ProbeDefense      bool `json:"probe_defense"`
-	DecoyBurst        int  `json:"decoy_burst"`
-	SourcePortHopping bool `json:"source_port_hopping"`
-	StallTimeoutMS    int  `json:"stall_timeout_ms"`
-	StallBytes        int  `json:"stall_bytes"`
+	ProbeDefense            bool   `json:"probe_defense"`
+	DecoyBurst              int    `json:"decoy_burst"`
+	SourcePortHopping       bool   `json:"source_port_hopping"`
+	ProtocolPool            string `json:"protocol_pool"`
+	ByteBudget              int    `json:"byte_budget"`
+	ByteBudgetMinIntervalMS int    `json:"byte_budget_min_interval_ms"`
+	StallTimeoutMS          int    `json:"stall_timeout_ms"`
+	StallBytes              int    `json:"stall_bytes"`
 }
 
 // BindConfigFromFile parses a Dementia JSON config file and returns the
@@ -56,12 +59,15 @@ func BindConfigFromFile(path string) ([]byte, BindConfig, error) {
 			BasePort:    fc.PortHopping.BasePort,
 			PortSpan:    fc.PortHopping.PortSpan,
 		},
-		PortHopping:       fc.PortHopping.Enabled,
-		SourcePortHopping: fc.SourcePortHopping,
-		ProbeDefense:      fc.ProbeDefense,
-		DecoyBurst:        fc.DecoyBurst,
-		StallTimeoutMS:    fc.StallTimeoutMS,
-		StallBytes:        fc.StallBytes,
+		PortHopping:             fc.PortHopping.Enabled,
+		SourcePortHopping:       fc.SourcePortHopping,
+		ProbeDefense:            fc.ProbeDefense,
+		DecoyBurst:              fc.DecoyBurst,
+		ProtocolPool:            fc.ProtocolPool,
+		ByteBudget:              fc.ByteBudget,
+		ByteBudgetMinIntervalMS: fc.ByteBudgetMinIntervalMS,
+		StallTimeoutMS:          fc.StallTimeoutMS,
+		StallBytes:              fc.StallBytes,
 	}
 	return secret, cfg, nil
 }

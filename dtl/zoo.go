@@ -1,0 +1,267 @@
+package dtl
+
+import "encoding/binary"
+
+// Zoo returns every built-in disguise. Dedicated implementations with real
+// structural builders come first (QUIC, STUN, DNS); the rest are fixed-prefix
+// templates that carry enough random bytes for the header nonce.
+func Zoo() []Disguise {
+	return []Disguise{
+		quicDisguise{},
+		stunDisguise{},
+		dnsDisguise{},
+		ntpDisguise(),
+		rtpDisguise("rtp", 111),
+		rtpDisguise("discord-voice", 120),
+		sipDisguise(),
+		coapDisguise(),
+		radiusDisguise(),
+		tftpDisguise(),
+		vxlanDisguise(),
+		geneveDisguise(),
+		snmpDisguise(),
+		syslogDisguise(),
+		utpDisguise(),
+		raknetDisguise(),
+		srtDisguise(),
+	}
+}
+
+// DefaultPools maps pool names to curated disguise sets.
+func DefaultPools() map[string][]Disguise {
+	all := Zoo()
+	byName := make(map[string]Disguise, len(all))
+	for _, d := range all {
+		byName[d.Name()] = d
+	}
+	pick := func(names ...string) []Disguise {
+		out := make([]Disguise, 0, len(names))
+		for _, n := range names {
+			if d, ok := byName[n]; ok {
+				out = append(out, d)
+			}
+		}
+		return out
+	}
+	return map[string][]Disguise{
+		// For networks with hard UDP allowlists.
+		"strict": pick("quic", "stun", "dns", "ntp"),
+		// Media, VoIP and gaming traffic.
+		"gaming_media": pick("stun", "rtp", "discord-voice", "raknet", "srt", "sip", "quic"),
+		// Everything, including infrastructure protocols.
+		"full_chaos": all,
+	}
+}
+
+// PoolByName resolves a protocol pool, falling back to "strict".
+func PoolByName(name string) []Disguise {
+	pools := DefaultPools()
+	if p, ok := pools[name]; ok && len(p) > 0 {
+		return p
+	}
+	return pools["strict"]
+}
+
+// --- template disguises -----------------------------------------------------
+
+func ntpDisguise() *templateDisguise {
+	h := make([]byte, 24)
+	h[0] = 0x23 // LI 0, version 4, mode 3 (client)
+	h[2] = 0x06
+	h[3] = 0xec
+	reply := append([]byte(nil), h...)
+	reply[0] = 0x24 // mode 4 (server)
+	return &templateDisguise{
+		name:       "ntp",
+		header:     h,
+		mutable:    []Region{{Offset: 16, Length: 8}},
+		probeReply: reply,
+		portLo:     123,
+		portHi:     123,
+	}
+}
+
+func rtpDisguise(name string, payloadType byte) *templateDisguise {
+	h := make([]byte, 12)
+	h[0] = 0x80
+	h[1] = payloadType
+	reply := append([]byte(nil), h...)
+	reply[0] = 0x80
+	return &templateDisguise{
+		name:       name,
+		header:     h,
+		mutable:    []Region{{Offset: 2, Length: 10}},
+		probeReply: reply,
+		portLo:     16384,
+		portHi:     32767,
+	}
+}
+
+func sipDisguise() *templateDisguise {
+	h := make([]byte, 40)
+	copy(h, "OPTIONS sip:")
+	copy(h[28:], " SIP/2.0\r\n")
+	for i := 38; i < 40; i++ {
+		h[i] = ' '
+	}
+	reply := []byte("SIP/2.0 400 Bad Request\r\n\r\n")
+	return &templateDisguise{
+		name:       "sip",
+		header:     h,
+		mutable:    []Region{{Offset: 12, Length: 16}},
+		probeReply: reply,
+		portLo:     5060,
+		portHi:     5060,
+	}
+}
+
+func coapDisguise() *templateDisguise {
+	h := make([]byte, 12)
+	h[0] = 0x48 // version 1, CON, token length 8
+	h[1] = 0x01 // GET
+	reply := make([]byte, 12)
+	reply[0] = 0x68 // version 1, ACK, token length 8
+	reply[1] = 0x45 // 2.05 Content
+	return &templateDisguise{
+		name:       "coap",
+		header:     h,
+		mutable:    []Region{{Offset: 2, Length: 10}},
+		probeReply: reply,
+		portLo:     5683,
+		portHi:     5683,
+	}
+}
+
+func radiusDisguise() *templateDisguise {
+	h := make([]byte, 20)
+	h[0] = 1 // Access-Request
+	reply := append([]byte(nil), h...)
+	reply[0] = 2 // Access-Accept
+	return &templateDisguise{
+		name:       "radius",
+		header:     h,
+		mutable:    []Region{{Offset: 1, Length: 1}, {Offset: 4, Length: 16}},
+		length:     &lengthField{offset: 2, size: 2, base: 0},
+		probeReply: reply,
+		portLo:     1812,
+		portHi:     1812,
+	}
+}
+
+func tftpDisguise() *templateDisguise {
+	h := make([]byte, 17)
+	binary.BigEndian.PutUint16(h[0:2], 1) // RRQ
+	copy(h[10:], "octet\x00")
+	reply := []byte{0x00, 0x05, 0x00, 0x01, 'e', 'r', 'r', 0}
+	return &templateDisguise{
+		name:       "tftp",
+		header:     h,
+		mutable:    []Region{{Offset: 2, Length: 8}},
+		probeReply: reply,
+		portLo:     69,
+		portHi:     69,
+	}
+}
+
+func vxlanDisguise() *templateDisguise {
+	h := make([]byte, 22)
+	h[0] = 0x08 // VXLAN flag: I
+	return &templateDisguise{
+		name:       "vxlan",
+		header:     h,
+		mutable:    []Region{{Offset: 4, Length: 3}, {Offset: 8, Length: 12}},
+		probeReply: append([]byte(nil), h...),
+		portLo:     4789,
+		portHi:     4789,
+	}
+}
+
+func geneveDisguise() *templateDisguise {
+	h := make([]byte, 22)
+	binary.BigEndian.PutUint16(h[2:4], 0x6558) // transparent Ethernet bridging
+	return &templateDisguise{
+		name:       "geneve",
+		header:     h,
+		mutable:    []Region{{Offset: 4, Length: 3}, {Offset: 8, Length: 12}},
+		probeReply: append([]byte(nil), h...),
+		portLo:     6081,
+		portHi:     6081,
+	}
+}
+
+func snmpDisguise() *templateDisguise {
+	h := make([]byte, 24)
+	h[0], h[1] = 0x30, 0x16 // SEQUENCE
+	h[2], h[3], h[4] = 0x02, 0x01, 0x01
+	h[5], h[6] = 0x04, 0x08 // community
+	h[15] = 0xa0
+	h[16] = 0x0b
+	h[17] = 0x02
+	h[18] = 0x01
+	return &templateDisguise{
+		name:       "snmp",
+		header:     h,
+		mutable:    []Region{{Offset: 7, Length: 8}, {Offset: 19, Length: 5}},
+		probeReply: append([]byte(nil), h...),
+		portLo:     161,
+		portHi:     161,
+	}
+}
+
+func syslogDisguise() *templateDisguise {
+	h := make([]byte, 40)
+	copy(h, "<134>1 - ")
+	copy(h[25:], " - - -")
+	for i := 31; i < 40; i++ {
+		h[i] = ' '
+	}
+	return &templateDisguise{
+		name:       "syslog",
+		header:     h,
+		mutable:    []Region{{Offset: 9, Length: 16}},
+		probeReply: append([]byte(nil), h...),
+		portLo:     514,
+		portHi:     514,
+	}
+}
+
+func utpDisguise() *templateDisguise {
+	h := make([]byte, 20)
+	h[0] = 0x10 // version 1, ST_DATA
+	return &templateDisguise{
+		name:       "utp",
+		header:     h,
+		mutable:    []Region{{Offset: 2, Length: 18}},
+		probeReply: append([]byte(nil), h...),
+		portLo:     6881,
+		portHi:     6881,
+	}
+}
+
+func raknetDisguise() *templateDisguise {
+	h := make([]byte, 17)
+	h[0] = 0x84 // Open Connection Request 1
+	copy(h[1:], []byte{0x00, 0xff, 0xff, 0x00, 0xfe, 0xfe, 0xfe, 0xfe, 0xfd, 0xfd, 0xfd, 0xfd, 0x12, 0x34, 0x56, 0x78})
+	return &templateDisguise{
+		name:       "raknet",
+		header:     h,
+		mutable:    []Region{{Offset: 9, Length: 8}},
+		probeReply: append([]byte(nil), h...),
+		portLo:     19132,
+		portHi:     19133,
+	}
+}
+
+func srtDisguise() *templateDisguise {
+	h := make([]byte, 16)
+	binary.BigEndian.PutUint16(h[0:2], 0x8000) // control packet
+	binary.BigEndian.PutUint16(h[2:4], 0x0007) // handshake
+	return &templateDisguise{
+		name:       "srt",
+		header:     h,
+		mutable:    []Region{{Offset: 4, Length: 12}},
+		probeReply: append([]byte(nil), h...),
+		portLo:     1024,
+		portHi:     65535,
+	}
+}
