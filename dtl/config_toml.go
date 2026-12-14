@@ -20,6 +20,7 @@ type TomlConfig struct {
 		SecretHex string `toml:"secret_hex"`
 	} `toml:"master"`
 	DTL struct {
+		LogLevel          string `toml:"log_level"`
 		ProtocolPool      string `toml:"protocol_pool"`
 		ProbeDefense      bool   `toml:"probe_defense"`
 		DecoyBurst        int    `toml:"decoy_burst"`
@@ -116,6 +117,7 @@ func BindConfigFromTOML(path string) ([]byte, BindConfig, error) {
 	}
 
 	cfg := BindConfig{
+		LogLevel: tc.DTL.LogLevel,
 		Epoch: EpochConfig{
 			MinDuration: time.Duration(tc.DTL.Epoch.MinDurationSec) * time.Second,
 			MaxDuration: time.Duration(tc.DTL.Epoch.MaxDurationSec) * time.Second,

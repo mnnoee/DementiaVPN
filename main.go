@@ -44,7 +44,25 @@ func printUsage() {
 	fmt.Printf("Usage: %s [-f/--foreground] INTERFACE-NAME\n", os.Args[0])
 }
 
-func warning() {
+// dementiaLogLevel maps the config names onto the device logger levels.
+// The daemon currently has two output tiers, so "info" equals "error" and
+// "all_debug" equals "debug".
+func dementiaLogLevel(name string) (int, bool) {
+	switch name {
+	case "none", "silent":
+		return device.LogLevelSilent, true
+	case "error", "info":
+		return device.LogLevelError, true
+	case "debug", "all_debug", "verbose":
+		return device.LogLevelVerbose, true
+	}
+	return 0, false
+}
+
+func warning(logLevel int) {
+	if logLevel == device.LogLevelSilent {
+		return
+	}
 	switch runtime.GOOS {
 	case "linux", "freebsd", "openbsd":
 		if os.Getenv(ENV_WG_PROCESS_FOREGROUND) == "1" {
@@ -71,7 +89,34 @@ func main() {
 		return
 	}
 
-	warning()
+	// The Dementia config also selects the log level; read it before
+	// anything can print so "none" really means no output at all.
+	var dementiaSecret []byte
+	var dementiaCfg dtl.BindConfig
+	haveDementiaCfg := false
+	if path := os.Getenv(ENV_DEMENTIA_CONFIG); path != "" {
+		if secret, cfg, err := dtl.LoadBindConfig(path); err == nil {
+			dementiaSecret, dementiaCfg, haveDementiaCfg = secret, cfg, true
+		}
+	}
+	logLevel := func() int {
+		if haveDementiaCfg && dementiaCfg.LogLevel != "" {
+			if lvl, ok := dementiaLogLevel(dementiaCfg.LogLevel); ok {
+				return lvl
+			}
+		}
+		switch os.Getenv("LOG_LEVEL") {
+		case "verbose", "debug":
+			return device.LogLevelVerbose
+		case "error":
+			return device.LogLevelError
+		case "silent", "none":
+			return device.LogLevelSilent
+		}
+		return device.LogLevelError
+	}()
+
+	warning(logLevel)
 
 	var foreground bool
 	var interfaceName string
@@ -103,19 +148,10 @@ func main() {
 		foreground = os.Getenv(ENV_WG_PROCESS_FOREGROUND) == "1"
 	}
 
-	// get log level (default: info)
-
-	logLevel := func() int {
-		switch os.Getenv("LOG_LEVEL") {
-		case "verbose", "debug":
-			return device.LogLevelVerbose
-		case "error":
-			return device.LogLevelError
-		case "silent":
-			return device.LogLevelSilent
-		}
-		return device.LogLevelError
-	}()
+	// A process that holds keys must not leave a core dump behind.
+	if logLevel != device.LogLevelVerbose {
+		_ = unix.Prctl(unix.PR_SET_DUMPABLE, 0, 0, 0, 0)
+	}
 
 	// open TUN device (or use supplied fd)
 
@@ -236,10 +272,14 @@ func main() {
 	var bind conn.Bind = conn.NewDefaultBind()
 	var ephemeralCfg dtl.EphemeralSettings
 	if configPath := os.Getenv(ENV_DEMENTIA_CONFIG); configPath != "" {
-		secret, cfg, err := dtl.LoadBindConfig(configPath)
-		if err != nil {
-			logger.Errorf("Failed to load Dementia config: %v", err)
-			os.Exit(ExitSetupFailed)
+		secret, cfg := dementiaSecret, dementiaCfg
+		if !haveDementiaCfg {
+			var err error
+			secret, cfg, err = dtl.LoadBindConfig(configPath)
+			if err != nil {
+				logger.Errorf("Failed to load Dementia config: %v", err)
+				os.Exit(ExitSetupFailed)
+			}
 		}
 		bind = dtl.NewBind(secret, cfg)
 		ephemeralCfg = cfg.Ephemeral

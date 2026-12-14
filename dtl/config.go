@@ -25,6 +25,7 @@ type FileProfile struct {
 type FileConfig struct {
 	ProtocolVersion string `json:"protocol_version"`
 	MasterSecretHex string `json:"master_secret_hex"`
+	LogLevel        string `json:"log_level"`
 	EpochSettings   struct {
 		MinDurationSec     int `json:"min_duration_sec"`
 		MaxDurationSec     int `json:"max_duration_sec"`
@@ -86,6 +87,7 @@ func BindConfigFromFile(path string) ([]byte, BindConfig, error) {
 		return nil, BindConfig{}, fmt.Errorf("dtl: master secret is %d bytes, need at least 16", len(secret))
 	}
 	cfg := BindConfig{
+		LogLevel: fc.LogLevel,
 		Epoch: EpochConfig{
 			MinDuration: time.Duration(fc.EpochSettings.MinDurationSec) * time.Second,
 			MaxDuration: time.Duration(fc.EpochSettings.MaxDurationSec) * time.Second,

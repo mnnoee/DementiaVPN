@@ -23,6 +23,7 @@ func TestBindConfigFromTOML(t *testing.T) {
 secret_hex = "00112233445566778899aabbccddeeff"
 
 [dtl]
+log_level = "none"
 protocol_pool = "strict"
 source_port_hopping = true
 grace_period_ms = 1500
@@ -59,8 +60,11 @@ enabled = true
 force = true
 self_sni = "vpn.my-domain.tld"
 listen_addr = "10.200.0.1:443"
-fallback_addr = "127.0.0.1:8443"
+fallback_addr = "unix:/run/nginx-decoy.sock"
 send_queue_size = 32
+failback_interval = "1s"
+failback_timeout = "500ms"
+idle_timeout = "60s"
 `
 	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
@@ -117,6 +121,16 @@ send_queue_size = 32
 	}
 	if !cfg.TCPFallback.Enabled || !cfg.TCPFallback.Force || cfg.TCPFallback.SelfSNI != "vpn.my-domain.tld" {
 		t.Fatalf("unexpected tcp fallback: %+v", cfg.TCPFallback)
+	}
+	if cfg.LogLevel != "none" {
+		t.Fatalf("unexpected log level: %q", cfg.LogLevel)
+	}
+	if cfg.TCPFallback.FallbackUnix != "/run/nginx-decoy.sock" || cfg.TCPFallback.FallbackAddr.IsValid() {
+		t.Fatalf("unix fallback not parsed: %+v", cfg.TCPFallback)
+	}
+	if cfg.TCPFallback.FailbackInterval != time.Second || cfg.TCPFallback.FailbackTimeout != 500*time.Millisecond ||
+		cfg.TCPFallback.IdleTimeout != time.Minute {
+		t.Fatalf("unexpected tcp timeouts: %+v", cfg.TCPFallback)
 	}
 	if cfg.TCPFallback.ListenAddr.String() != "10.200.0.1:443" || cfg.TCPFallback.FallbackAddr.String() != "127.0.0.1:8443" {
 		t.Fatalf("unexpected tcp fallback addresses: %+v", cfg.TCPFallback)

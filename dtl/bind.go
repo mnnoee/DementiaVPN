@@ -24,7 +24,10 @@ var ErrPacketTooLarge = errors.New("dtl: wrapped packet exceeds maximum UDP payl
 // BindConfig configures a DementiaBind. Both peers must share the same
 // MasterSecret and the same epoch settings.
 type BindConfig struct {
-	Epoch EpochConfig
+	// LogLevel is "none", "error", "info", "debug" or "all_debug". Empty
+	// keeps the daemon's environment/default setting.
+	LogLevel string
+	Epoch    EpochConfig
 	// ProtocolPool selects a built-in disguise set: strict, gaming_media or
 	// full_chaos. It is ignored when Disguises is set.
 	ProtocolPool string
