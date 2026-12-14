@@ -3,7 +3,6 @@ package dtl
 import (
 	"math"
 	mrand "math/rand"
-	"net/netip"
 	"time"
 )
 
@@ -100,10 +99,7 @@ func (b *Bind) chaosInterval(rng *mrand.Rand) time.Duration {
 // sendDecoy emits one authenticated decoy packet to ep.
 func (b *Bind) sendDecoy(ep *Endpoint) error {
 	keys := b.cache.currentKeys(b.now())
-	dst := ep.AddrPort
-	if b.cfg.PortHopping && !b.routesTCP(dst) {
-		dst = netip.AddrPortFrom(dst.Addr(), b.destinationPort(keys))
-	}
+	dst := b.sendDestination(ep.AddrPort, keys)
 	pkt, err := b.seal(keys, b.seq.Add(1)-1, FlagDecoy, nil, false)
 	if err != nil {
 		return err

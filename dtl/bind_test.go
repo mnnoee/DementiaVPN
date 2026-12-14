@@ -818,6 +818,48 @@ func TestReceiveSurvivesCarrierSwitch(t *testing.T) {
 	}
 }
 
+// TestTCPFallbackUsesCanonicalPort covers the live-lab failure mode: WireGuard
+// roams its endpoint to a hopped UDP source port, but the TCP fallback must
+// dial the configured TLS port.
+func TestTCPFallbackUsesCanonicalPort(t *testing.T) {
+	srvCfg := testBindConfig()
+	srvCfg.TCPFallback = TCPFallbackConfig{
+		Enabled:       true,
+		SelfSNI:       "vpn.test.lab",
+		ListenAddr:    netip.MustParseAddrPort("127.0.0.1:0"),
+		SendQueueSize: 8,
+	}
+	srv := NewBind(testSecret(), srvCfg)
+	port := openTestBind(t, srv)
+
+	cliCfg := testBindConfig()
+	cliCfg.TCPFallback = TCPFallbackConfig{Enabled: true, SelfSNI: "vpn.test.lab", SendQueueSize: 8}
+	cli := NewBind(testSecret(), cliCfg)
+	openTestBind(t, cli)
+
+	if _, err := cli.ParseEndpoint(fmt.Sprintf("127.0.0.1:%d", port)); err != nil {
+		t.Fatal(err)
+	}
+
+	// Force the switch without any UDP traffic.
+	cli.rotationsWithoutRx.Store(2)
+	cli.recvMark.Store(time.Now().Add(-time.Minute).UnixNano())
+	cli.sentSinceMark.Store(20000)
+	cli.lastRotate.Store(0)
+	cli.maybeRotate(cli.cache.currentKeys(cli.now()))
+	if _, ok := cli.getCarrier().(*TCPCarrier); !ok {
+		t.Fatal("bind did not switch to the TCP carrier")
+	}
+
+	// The WireGuard endpoint roamed to a hopped UDP port (dead here).
+	roamed := &Endpoint{AddrPort: netip.MustParseAddrPort("127.0.0.1:9")}
+	payload := []byte("canonical tcp")
+	if err := cli.Send([][]byte{payload}, roamed); err != nil {
+		t.Fatalf("send over TCP: %v", err)
+	}
+	receivePayloadEqual(t, srv.receive, payload)
+}
+
 // TestCarrierReopenAfterClose mirrors device.BindUpdate: the same Bind (and
 // the same carrier objects) is closed and reopened when listen_port is set.
 func TestCarrierReopenAfterClose(t *testing.T) {

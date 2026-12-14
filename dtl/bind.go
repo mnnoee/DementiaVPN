@@ -121,6 +121,10 @@ type Bind struct {
 	lastHandshake atomic.Int64
 	lastSend      atomic.Int64
 	lastPeer      atomic.Pointer[Endpoint]
+	// canonicalPort is the endpoint port from configuration. UDP port hopping
+	// makes WireGuard roam to the hopped source port; the TCP fallback must
+	// dial the configured port instead.
+	canonicalPort atomic.Uint32
 
 	recvMark           atomic.Int64
 	sentSinceMark      atomic.Uint64
@@ -388,6 +392,9 @@ func (b *Bind) ParseEndpoint(s string) (conn.Endpoint, error) {
 	if err != nil {
 		return nil, err
 	}
+	if ap.Port() != 0 {
+		b.canonicalPort.Store(uint32(ap.Port()))
+	}
 	return &Endpoint{AddrPort: ap}, nil
 }
 
@@ -419,10 +426,7 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	b.lastPeer.Store(e)
 	b.lastSend.Store(now.UnixNano())
 
-	dst := e.AddrPort
-	if b.cfg.PortHopping && !b.routesTCP(dst) {
-		dst = netip.AddrPortFrom(dst.Addr(), b.destinationPort(keys))
-	}
+	dst := b.sendDestination(e.AddrPort, keys)
 
 	for _, buf := range bufs {
 		b.sentSinceMark.Add(uint64(len(buf)))
@@ -584,6 +588,28 @@ func (b *Bind) routesTCP(addr netip.AddrPort) bool {
 		return c.usesTCP(addr)
 	}
 	return false
+}
+
+// sendDestination applies port hopping to a datagram's destination, except
+// when it leaves through TCP: the TLS listener has its own port. After the
+// client switches to TCP the WireGuard endpoint may have roamed to a hopped
+// UDP source port, so the configured port is restored.
+func (b *Bind) sendDestination(addr netip.AddrPort, keys EpochKeys) netip.AddrPort {
+	switch {
+	case b.cfg.PortHopping && !b.routesTCP(addr):
+		return netip.AddrPortFrom(addr.Addr(), b.destinationPort(keys))
+	case b.tcpOnly() && !b.cfg.TCPFallback.ListenAddr.IsValid():
+		if p := uint16(b.canonicalPort.Load()); p != 0 {
+			return netip.AddrPortFrom(addr.Addr(), p)
+		}
+	}
+	return addr
+}
+
+// tcpOnly reports whether the active carrier is the pure TCP transport.
+func (b *Bind) tcpOnly() bool {
+	_, ok := b.getCarrier().(*TCPCarrier)
+	return ok
 }
 
 // destinationPort picks the peer port for the current disguise: canonical
