@@ -29,6 +29,14 @@ type BindConfig struct {
 	Profile   *TrafficProfile
 	// PortHopping replaces the destination port with the epoch port.
 	PortHopping bool
+	// ProbeDefense answers unauthenticated packets with cover-service replies.
+	ProbeDefense bool
+	// ProbeRate and ProbeBurst bound cover replies per second. Defaults: 10/s, burst 20.
+	ProbeRate  float64
+	ProbeBurst int
+	// DecoyBurst sends this many decoy packets before a WireGuard handshake
+	// initiation (at most once per five seconds). Zero disables it.
+	DecoyBurst int
 	// PaddingFragments are real packet snippets used to fill padding.
 	PaddingFragments [][]byte
 	// MaxPacketSize caps the outer UDP payload. Zero means MaxUDPPayload.
@@ -47,6 +55,13 @@ type Bind struct {
 	mark uint32
 
 	seq atomic.Uint64
+
+	probeMu     sync.Mutex
+	probeTokens float64
+	probeLast   time.Time
+	probeSeq    atomic.Uint64
+
+	lastHandshake atomic.Int64
 
 	replayMu sync.Mutex
 	replay   map[replayKey]*replay.Filter
@@ -72,6 +87,12 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 	}
 	if cfg.MaxPacketSize <= 0 || cfg.MaxPacketSize > MaxUDPPayload {
 		cfg.MaxPacketSize = MaxUDPPayload
+	}
+	if cfg.ProbeRate <= 0 {
+		cfg.ProbeRate = 10
+	}
+	if cfg.ProbeBurst <= 0 {
+		cfg.ProbeBurst = 20
 	}
 	if len(cfg.PaddingFragments) == 0 {
 		for i := range cfg.Templates {
@@ -163,6 +184,17 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 		return net.ErrClosed
 	}
 	for _, buf := range bufs {
+		if b.cfg.DecoyBurst > 0 && isHandshakeInitiation(buf) && b.claimHandshakeBurst() {
+			for i := 0; i < b.cfg.DecoyBurst; i++ {
+				decoy, err := b.seal(keys, b.seq.Add(1)-1, FlagDecoy, nil)
+				if err != nil {
+					return err
+				}
+				if _, err := udp.WriteToUDPAddrPort(decoy, dst); err != nil {
+					return err
+				}
+			}
+		}
 		seq := b.seq.Add(1) - 1
 		pkt, err := b.seal(keys, seq, FlagData, buf)
 		if err != nil {
@@ -197,6 +229,7 @@ func (b *Bind) receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, er
 
 	inner, _, ok := b.openPacket(bufs[0][:n], addr)
 	if !ok {
+		b.maybeProbeReply(udp, addr, bufs[0][:n])
 		return 1, nil
 	}
 	copy(bufs[0], inner)
@@ -310,6 +343,66 @@ func (b *Bind) acceptReplay(addr netip.AddrPort, epoch, seq uint64) bool {
 func packetRNG(keys EpochKeys, seq uint64) *mrand.Rand {
 	seed := binary.BigEndian.Uint64(keys.PadSeed[:8]) ^ seq*0x9e3779b97f4a7c15
 	return mrand.New(mrand.NewSource(int64(seed)))
+}
+
+// isHandshakeInitiation reports whether pkt is a WireGuard handshake
+// initiation (message type 1, little-endian).
+func isHandshakeInitiation(pkt []byte) bool {
+	return len(pkt) >= 4 && binary.LittleEndian.Uint32(pkt[:4]) == 1
+}
+
+// claimHandshakeBurst rate-limits decoy bursts to one per five seconds.
+func (b *Bind) claimHandshakeBurst() bool {
+	now := time.Now().UnixNano()
+	for {
+		last := b.lastHandshake.Load()
+		if now-last < int64(5*time.Second) {
+			return false
+		}
+		if b.lastHandshake.CompareAndSwap(last, now) {
+			return true
+		}
+	}
+}
+
+// maybeProbeReply answers an unauthenticated packet with a cover-service
+// reply, as a real QUIC/STUN/DNS server would. Replies are rate limited to
+// avoid becoming a reflector.
+func (b *Bind) maybeProbeReply(udp *net.UDPConn, addr netip.AddrPort, pkt []byte) {
+	if !b.cfg.ProbeDefense || len(pkt) < MinOuterHeader {
+		return
+	}
+	if !b.allowProbe() {
+		return
+	}
+	idx := int(b.probeSeq.Add(1)) % len(b.cfg.Templates)
+	reply := b.cfg.Templates[idx].BuildProbeReply(pkt)
+	if len(reply) == 0 {
+		return
+	}
+	_, _ = udp.WriteToUDPAddrPort(reply, addr)
+}
+
+// allowProbe implements a token bucket for cover replies.
+func (b *Bind) allowProbe() bool {
+	now := time.Now()
+	b.probeMu.Lock()
+	defer b.probeMu.Unlock()
+	if b.probeLast.IsZero() {
+		b.probeTokens = float64(b.cfg.ProbeBurst)
+	} else {
+		elapsed := now.Sub(b.probeLast).Seconds()
+		b.probeTokens += elapsed * b.cfg.ProbeRate
+		if max := float64(b.cfg.ProbeBurst); b.probeTokens > max {
+			b.probeTokens = max
+		}
+	}
+	b.probeLast = now
+	if b.probeTokens < 1 {
+		return false
+	}
+	b.probeTokens--
+	return true
 }
 
 // Endpoint is a UDP endpoint with the source cache required by conn.Endpoint.

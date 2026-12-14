@@ -186,3 +186,144 @@ func TestParseEndpointErrors(t *testing.T) {
 		t.Fatal("invalid endpoint accepted")
 	}
 }
+
+func readRaw(t *testing.T, b *Bind, timeout time.Duration) []byte {
+	t.Helper()
+	b.mu.Lock()
+	udp := b.udp
+	b.mu.Unlock()
+	if udp == nil {
+		t.Fatal("bind is not open")
+	}
+	udp.SetReadDeadline(time.Now().Add(timeout))
+	buf := make([]byte, 2048)
+	n, _, err := udp.ReadFromUDPAddrPort(buf)
+	if err != nil {
+		return nil
+	}
+	return append([]byte(nil), buf[:n]...)
+}
+
+func TestProbeDefense(t *testing.T) {
+	cfg := testBindConfig()
+	cfg.ProbeDefense = true
+	srv := NewBind(testSecret(), cfg)
+	port := openTestBind(t, srv)
+	cli := NewBind(testSecret(), testBindConfig())
+	openTestBind(t, cli)
+
+	cli.mu.Lock()
+	udp := cli.udp
+	cli.mu.Unlock()
+	garbage := bytes.Repeat([]byte{0xde, 0xad, 0xbe, 0xef}, 4)
+	if _, err := udp.WriteToUDPAddrPort(garbage, netip.MustParseAddrPort(fmt.Sprintf("127.0.0.1:%d", port))); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := receiveOne(t, srv.receive); ok {
+		t.Fatal("garbage packet accepted as authentic")
+	}
+	reply := readRaw(t, cli, time.Second)
+	if reply == nil {
+		t.Fatal("server did not answer the active probe")
+	}
+	valid := false
+	for i := range srv.cfg.Templates {
+		if len(reply) == len(srv.cfg.Templates[i].ProbeReply) {
+			valid = true
+			break
+		}
+	}
+	if !valid {
+		t.Fatalf("cover reply of %d bytes does not match any template", len(reply))
+	}
+}
+
+func TestProbeDefenseDisabled(t *testing.T) {
+	srv := NewBind(testSecret(), testBindConfig())
+	port := openTestBind(t, srv)
+	cli := NewBind(testSecret(), testBindConfig())
+	openTestBind(t, cli)
+
+	cli.mu.Lock()
+	udp := cli.udp
+	cli.mu.Unlock()
+	garbage := bytes.Repeat([]byte{0xde, 0xad}, 8)
+	if _, err := udp.WriteToUDPAddrPort(garbage, netip.MustParseAddrPort(fmt.Sprintf("127.0.0.1:%d", port))); err != nil {
+		t.Fatal(err)
+	}
+	receiveOne(t, srv.receive)
+	if reply := readRaw(t, cli, 100*time.Millisecond); reply != nil {
+		t.Fatalf("unexpected reply of %d bytes with probe defense disabled", len(reply))
+	}
+}
+
+func TestProbeDefenseRateLimit(t *testing.T) {
+	cfg := testBindConfig()
+	cfg.ProbeDefense = true
+	cfg.ProbeRate = 0.001
+	cfg.ProbeBurst = 2
+	srv := NewBind(testSecret(), cfg)
+	port := openTestBind(t, srv)
+	cli := NewBind(testSecret(), testBindConfig())
+	openTestBind(t, cli)
+
+	cli.mu.Lock()
+	udp := cli.udp
+	cli.mu.Unlock()
+	dst := netip.MustParseAddrPort(fmt.Sprintf("127.0.0.1:%d", port))
+	for i := 0; i < 5; i++ {
+		if _, err := udp.WriteToUDPAddrPort([]byte("garbage-probe-payload"), dst); err != nil {
+			t.Fatal(err)
+		}
+		receiveOne(t, srv.receive)
+	}
+	for i := 0; i < 2; i++ {
+		if reply := readRaw(t, cli, time.Second); reply == nil {
+			t.Fatalf("reply %d missing within the burst", i)
+		}
+	}
+	if reply := readRaw(t, cli, 100*time.Millisecond); reply != nil {
+		t.Fatalf("rate limit exceeded: got an extra %d-byte reply", len(reply))
+	}
+}
+
+func TestDecoyBurstBeforeHandshake(t *testing.T) {
+	cfg := testBindConfig()
+	cfg.DecoyBurst = 2
+	a := NewBind(testSecret(), cfg)
+	b := NewBind(testSecret(), testBindConfig())
+	openTestBind(t, a)
+	portB := openTestBind(t, b)
+	ep := endpointFor(t, b, portB)
+
+	handshake := make([]byte, 148)
+	handshake[0] = 1 // WireGuard handshake initiation
+	if err := a.Send([][]byte{handshake}, ep); err != nil {
+		t.Fatal(err)
+	}
+
+	decoys := 0
+	for i := 0; i < 5; i++ {
+		got, ok := receiveOne(t, b.receive)
+		if !ok {
+			decoys++
+			continue
+		}
+		if !bytes.Equal(got, handshake) {
+			t.Fatal("unexpected payload after decoys")
+		}
+		break
+	}
+	if decoys != 2 {
+		t.Fatalf("got %d decoys, want 2", decoys)
+	}
+
+	// A second handshake within five seconds must not produce decoys.
+	if err := a.Send([][]byte{handshake}, ep); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := receiveOne(t, b.receive)
+	if !ok || !bytes.Equal(got, handshake) {
+		t.Fatal("second handshake did not arrive directly")
+	}
+}
