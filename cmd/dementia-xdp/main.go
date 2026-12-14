@@ -77,10 +77,25 @@ func main() {
 		})
 	}
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "dementia-xdp: attach: %v\n", err)
+		fmt.Fprintf(os.Stderr, "dementia-xdp: attach xdp: %v\n", err)
 		os.Exit(1)
 	}
 	defer lnk.Close()
-	fmt.Printf("dementia-xdp: attached to %s, pool %d-%d -> %d\n", *iface, *start, *end, *target)
+
+	// TC egress rewrites the reply source port back to the port the client
+	// targeted, so the reverse NAT mapping still matches.
+	tcProg := coll.Programs["tc_dementia_reply"]
+	tcLink, err := link.AttachTCX(link.TCXOptions{
+		Program:   tcProg,
+		Interface: ifi.Index,
+		Attach:    ebpf.AttachTCXEgress,
+	})
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "dementia-xdp: attach tc egress: %v\n", err)
+		os.Exit(1)
+	}
+	defer tcLink.Close()
+
+	fmt.Printf("dementia-xdp: attached xdp+tc to %s, pool %d-%d -> %d\n", *iface, *start, *end, *target)
 	select {}
 }

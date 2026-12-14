@@ -1,18 +1,32 @@
 // SPDX-License-Identifier: MIT
 //
-// xdp_redirect: rewrite the UDP destination port of packets in the Dementia
-// hopping pool to the local daemon port, at the XDP hook, without conntrack.
+// Symmetric port multiplexer for Dementia.
 //
-// Built with: clang -O2 -target bpf -c xdp_redirect.c -o xdp_redirect.o
+//   XDP ingress: packet in the hopping pool -> remember (client ip, client port)
+//                -> original destination port, rewrite dst_port to the daemon.
+//   TC egress:   reply from the daemon -> look the tuple up and rewrite
+//                src_port back to the original destination port.
+//
+// The UDP checksum is updated incrementally (RFC 1624) in both directions, so
+// NAT devices on the path can still validate it.
+//
+// Built with:
+//   clang -O2 -g -target bpf -c xdp_redirect.c -o xdp_redirect.o
 
 #define SEC(name) __attribute__((section(name), used))
 
 typedef unsigned char __u8;
 typedef unsigned short __u16;
 typedef unsigned int __u32;
+typedef unsigned long long __u64;
+typedef long __s64;
 
 #define XDP_PASS 2
+#define TC_ACT_OK 0
 #define BPF_MAP_TYPE_ARRAY 2
+#define BPF_MAP_TYPE_LRU_HASH 9
+#define BPF_ANY 0
+
 #define __uint(name, val) int (*name)[val]
 #define __type(name, val) typeof(val) *name
 
@@ -23,6 +37,27 @@ struct xdp_md {
 	__u32 ingress_ifindex;
 	__u32 rx_queue_index;
 	__u32 egress_ifindex;
+};
+
+// Prefix of struct __sk_buff up to data_end (see uapi/linux/bpf.h).
+struct __sk_buff {
+	__u32 len;
+	__u32 pkt_type;
+	__u32 mark;
+	__u32 queue_mapping;
+	__u32 protocol;
+	__u32 vlan_present;
+	__u32 vlan_tci;
+	__u32 vlan_proto;
+	__u32 priority;
+	__u32 ingress_ifindex;
+	__u32 ifindex;
+	__u32 tc_index;
+	__u32 cb[5];
+	__u32 hash;
+	__u32 tc_classid;
+	__u32 data;
+	__u32 data_end;
 };
 
 struct ethhdr {
@@ -51,6 +86,12 @@ struct udphdr {
 	__u16 check;
 } __attribute__((packed));
 
+struct tuple_key {
+	__u32 saddr;
+	__u16 sport;
+	__u16 pad;
+};
+
 struct cfg_t {
 	__u32 start;
 	__u32 end;
@@ -64,10 +105,30 @@ struct {
 	__type(value, struct cfg_t);
 } cfg SEC(".maps");
 
+struct {
+	__uint(type, BPF_MAP_TYPE_LRU_HASH);
+	__uint(max_entries, 65536);
+	__type(key, struct tuple_key);
+	__type(value, __u32);
+} client_tuple SEC(".maps");
+
 static void *(*bpf_map_lookup_elem)(void *map, const void *key) = (void *)1;
+static long (*bpf_map_update_elem)(void *map, const void *key, const void *value, __u64 flags) = (void *)2;
 
 static __u16 bswap16(__u16 v) {
 	return (v >> 8) | (v << 8);
+}
+
+static __u16 csum_fold(__u32 sum) {
+	sum = (sum & 0xffff) + (sum >> 16);
+	sum = (sum & 0xffff) + (sum >> 16);
+	return (__u16)sum;
+}
+
+// RFC 1624: HC' = ~(~HC + ~m + m')
+static __u16 csum_replace16(__u16 checksum, __u16 old, __u16 new) {
+	__u32 sum = (__u16)~checksum + (__u16)~old + new;
+	return ~csum_fold(sum);
 }
 
 SEC("xdp")
@@ -86,10 +147,10 @@ int xdp_dementia_redirect(struct xdp_md *ctx) {
 		return XDP_PASS;
 	if (ip->proto != 17)
 		return XDP_PASS;
-
 	__u32 ihl = (ip->ihl_version & 0x0f) * 4;
 	if (ihl < 20)
 		return XDP_PASS;
+
 	struct udphdr *udp = (void *)((char *)ip + ihl);
 	if ((void *)(udp + 1) > data_end)
 		return XDP_PASS;
@@ -103,10 +164,60 @@ int xdp_dementia_redirect(struct xdp_md *ctx) {
 	if (dport < conf->start || dport >= conf->end)
 		return XDP_PASS;
 
+	struct tuple_key key = {};
+	key.saddr = ip->saddr;
+	key.sport = udp->source;
+	__u32 orig = dport;
+	bpf_map_update_elem(&client_tuple, &key, &orig, BPF_ANY);
+
+	if (udp->check)
+		udp->check = csum_replace16(udp->check, udp->dest, bswap16((__u16)conf->target));
 	udp->dest = bswap16((__u16)conf->target);
-	// IPv4 allows a zero UDP checksum ("not computed"); the receiver accepts it.
-	udp->check = 0;
 	return XDP_PASS;
+}
+
+SEC("tc")
+int tc_dementia_reply(struct __sk_buff *skb) {
+	void *data = (void *)(long)skb->data;
+	void *data_end = (void *)(long)skb->data_end;
+
+	struct ethhdr *eth = data;
+	if ((void *)(eth + 1) > data_end)
+		return TC_ACT_OK;
+	if (eth->proto != bswap16(0x0800))
+		return TC_ACT_OK;
+
+	struct iphdr *ip = (void *)(eth + 1);
+	if ((void *)(ip + 1) > data_end)
+		return TC_ACT_OK;
+	if (ip->proto != 17)
+		return TC_ACT_OK;
+	__u32 ihl = (ip->ihl_version & 0x0f) * 4;
+	if (ihl < 20)
+		return TC_ACT_OK;
+
+	struct udphdr *udp = (void *)((char *)ip + ihl);
+	if ((void *)(udp + 1) > data_end)
+		return TC_ACT_OK;
+
+	__u32 zero = 0;
+	struct cfg_t *conf = bpf_map_lookup_elem(&cfg, &zero);
+	if (!conf)
+		return TC_ACT_OK;
+	if (udp->source != bswap16((__u16)conf->target))
+		return TC_ACT_OK;
+
+	struct tuple_key key = {};
+	key.saddr = ip->daddr;
+	key.sport = udp->dest;
+	__u32 *orig = bpf_map_lookup_elem(&client_tuple, &key);
+	if (!orig)
+		return TC_ACT_OK;
+
+	if (udp->check)
+		udp->check = csum_replace16(udp->check, udp->source, bswap16((__u16)*orig));
+	udp->source = bswap16((__u16)*orig);
+	return TC_ACT_OK;
 }
 
 char _license[] SEC("license") = "GPL";
