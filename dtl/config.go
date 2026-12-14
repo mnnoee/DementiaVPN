@@ -53,6 +53,14 @@ type FileConfig struct {
 		IdleTimeoutSec int    `json:"idle_timeout_sec"`
 		MaxTTLSec      int    `json:"max_ttl_sec"`
 	} `json:"ephemeral"`
+	TCPFallback struct {
+		Enabled       bool   `json:"enabled"`
+		Force         bool   `json:"force"`
+		SelfSNI       string `json:"self_sni"`
+		ListenAddr    string `json:"listen_addr"`
+		FallbackAddr  string `json:"fallback_addr"`
+		SendQueueSize int    `json:"send_queue_size"`
+	} `json:"tcp_fallback"`
 }
 
 // BindConfigFromFile parses a Dementia JSON config file and returns the
@@ -111,6 +119,23 @@ func BindConfigFromFile(path string) ([]byte, BindConfig, error) {
 	if fc.Ephemeral.PoolCIDR != "" {
 		if p, err := netip.ParsePrefix(fc.Ephemeral.PoolCIDR); err == nil {
 			cfg.Ephemeral.Pool = p
+		}
+	}
+	tf := fc.TCPFallback
+	cfg.TCPFallback = TCPFallbackConfig{
+		Enabled:       tf.Enabled,
+		Force:         tf.Force,
+		SelfSNI:       tf.SelfSNI,
+		SendQueueSize: tf.SendQueueSize,
+	}
+	if tf.ListenAddr != "" {
+		if ap, err := netip.ParseAddrPort(tf.ListenAddr); err == nil {
+			cfg.TCPFallback.ListenAddr = ap
+		}
+	}
+	if tf.FallbackAddr != "" {
+		if ap, err := netip.ParseAddrPort(tf.FallbackAddr); err == nil {
+			cfg.TCPFallback.FallbackAddr = ap
 		}
 	}
 	return secret, cfg, nil

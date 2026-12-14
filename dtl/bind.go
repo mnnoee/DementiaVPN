@@ -399,7 +399,7 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	b.lastSend.Store(now.UnixNano())
 
 	dst := e.AddrPort
-	if b.cfg.PortHopping {
+	if b.cfg.PortHopping && !b.usingTCP() {
 		dst = netip.AddrPortFrom(dst.Addr(), b.destinationPort(keys))
 	}
 
@@ -520,6 +520,13 @@ func (b *Bind) randomPort() uint16 {
 		return b.ports.Random()
 	}
 	return b.cfg.Epoch.BasePort
+}
+
+// usingTCP reports whether the active carrier is the TLS fallback. UDP port
+// hopping does not apply there: the TCP listener has its own port.
+func (b *Bind) usingTCP() bool {
+	_, ok := b.getCarrier().(*TCPCarrier)
+	return ok
 }
 
 // destinationPort picks the peer port for the current disguise: canonical
