@@ -328,7 +328,7 @@ func main() {
 				// The TUN address is assigned after the daemon starts, so the
 				// control socket may not be bindable yet.
 				for {
-					srv, err := control.NewServer(ephemeralCfg.ControlAddr, alloc)
+					srv, err := control.NewServerOnInterface(ephemeralCfg.ControlAddr, interfaceName, alloc)
 					if err == nil {
 						defer srv.Close()
 						if serr := srv.Serve(); serr != nil {

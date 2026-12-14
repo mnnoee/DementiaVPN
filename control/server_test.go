@@ -128,3 +128,23 @@ func TestClientTimeout(t *testing.T) {
 		t.Fatal("request without a server succeeded")
 	}
 }
+
+func TestRequestRateLimit(t *testing.T) {
+	alloc := newFakeAllocator()
+	srv := startTestServer(t, alloc)
+	cli, err := NewClient(srv.Addr())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	granted := 0
+	for i := 0; i < 30; i++ {
+		if _, err := cli.RequestEphemeral(30 * time.Millisecond); err == nil {
+			granted++
+		}
+	}
+	if granted == 0 || granted > int(requestBurst)+6 {
+		t.Fatalf("granted %d of 30 rapid requests, want 1..%d", granted, int(requestBurst)+6)
+	}
+}
