@@ -203,7 +203,7 @@ func (c *UDPCarrier) openSocketLocked(h *hopper) (*net.UDPConn, error) {
 	c.startReader(sock, h)
 
 	for old, st := range h.sockets {
-		if old == sock || old == c.prepared {
+		if old == sock || old == c.prepared || old == h.current {
 			continue
 		}
 		if time.Since(st.created) > h.grace {
@@ -215,7 +215,7 @@ func (c *UDPCarrier) openSocketLocked(h *hopper) (*net.UDPConn, error) {
 		var oldest *net.UDPConn
 		var oldestAt time.Time
 		for s, st := range h.sockets {
-			if s == sock || s == c.prepared {
+			if s == sock || s == c.prepared || s == h.current {
 				continue
 			}
 			if oldest == nil || st.created.Before(oldestAt) {

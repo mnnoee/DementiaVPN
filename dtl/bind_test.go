@@ -457,8 +457,19 @@ func TestSocketRotationRetiresOldSockets(t *testing.T) {
 	if portFirst == port1 || port1 == port2 || portFirst == port2 {
 		t.Fatalf("source ports did not rotate: %d %d %d", portFirst, port1, port2)
 	}
-	if keptFirst || kept1 {
-		t.Fatal("sockets were not retired with a zero grace period")
+	if keptFirst {
+		t.Fatal("socket from two rotations ago was not retired")
+	}
+	// The previous socket is protected while it is current; the next
+	// rotation reaps it.
+	if err := uc.Rotate(); err != nil {
+		t.Fatal(err)
+	}
+	uc.mu.Lock()
+	_, kept1 = uc.hopper.sockets[c1]
+	uc.mu.Unlock()
+	if kept1 {
+		t.Fatal("previous socket was not retired on the next rotation")
 	}
 }
 
