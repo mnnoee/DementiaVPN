@@ -53,6 +53,9 @@ type TomlConfig struct {
 			MaxPacketSize int    `toml:"max_packet_size"`
 			ProfilesFile  string `toml:"profiles_file"`
 		} `toml:"padding"`
+		VolumeProfile struct {
+			Mode string `toml:"mode"`
+		} `toml:"volume_profile"`
 		VRTC struct {
 			Enabled         bool     `toml:"enabled"`
 			SyncIntervalMin string   `toml:"sync_interval_min"`
@@ -243,6 +246,16 @@ func BindConfigFromTOML(path string) ([]byte, BindConfig, error) {
 			}
 			cfg.TCPFallback.FallbackAddr = ap
 		}
+	}
+
+	switch mode := strings.ToLower(strings.TrimSpace(tc.DTL.VolumeProfile.Mode)); mode {
+	case "", "stealth":
+		cfg.VolumeProfile.Mode = "stealth"
+	case "unlimited":
+		cfg.VolumeProfile.Mode = "unlimited"
+		fmt.Fprintln(os.Stderr, "dtl: warning: [dtl.volume_profile] mode = \"unlimited\" disables volume-aware profiles")
+	default:
+		return nil, BindConfig{}, fmt.Errorf("dtl: volume_profile.mode: unknown mode %q", mode)
 	}
 
 	if pf := tc.DTL.Padding.ProfilesFile; pf != "" {

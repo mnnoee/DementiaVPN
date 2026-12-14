@@ -169,6 +169,14 @@ func applyProfiles(cfg *BindConfig, profiles map[string]FileProfile, active stri
 		entry = profiles[name]
 	}
 	cfg.Profile = trafficProfileFrom(name, entry.SizeQuantiles)
+	// In stealth mode keep every profile so the size can follow volume.
+	cfg.VolumeProfiles = nil
+	if !cfg.VolumeProfile.Unlimited() {
+		for _, n := range names {
+			cfg.VolumeProfiles = append(cfg.VolumeProfiles, trafficProfileFrom(n, profiles[n].SizeQuantiles))
+		}
+		sortProfilesBySize(cfg.VolumeProfiles)
+	}
 	for _, hx := range entry.ConfabulationPrefixes {
 		raw, err := hex.DecodeString(hx)
 		if err == nil && len(raw) > 0 {

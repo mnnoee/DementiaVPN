@@ -84,6 +84,11 @@ type BindConfig struct {
 	GracePeriod time.Duration
 	// PaddingFragments are real packet snippets used to fill padding.
 	PaddingFragments [][]byte
+	// VolumeProfile selects whether the padding profile follows volume.
+	VolumeProfile VolumeProfileConfig
+	// VolumeProfiles are the selectable profiles, ordered by median size.
+	// Filled from the profile database in stealth mode.
+	VolumeProfiles []*TrafficProfile
 	// MaxPacketSize caps the outer UDP payload. Zero means MaxUDPPayload.
 	MaxPacketSize int
 }
@@ -103,6 +108,9 @@ type Bind struct {
 	carrierMu   sync.RWMutex
 	ports       *PortSpec
 	planner     *rotationPlanner
+	// volumeProfiles enables volume-aware padding; empty in unlimited mode.
+	volumeProfiles []*TrafficProfile
+	rate           rateMeter
 
 	portCounter atomic.Uint64
 
@@ -222,6 +230,10 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 	if cfg.Profile == nil {
 		cfg.Profile = DefaultTrafficProfile()
 	}
+	if cfg.VolumeProfile.Unlimited() {
+		cfg.VolumeProfiles = nil
+	}
+	sortProfilesBySize(cfg.VolumeProfiles)
 	if cfg.Epoch.ProfileCount == 0 {
 		cfg.Epoch.ProfileCount = len(disguises)
 	}
@@ -290,13 +302,14 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 		cfg.VRTC.MaxSlewStep = 50 * time.Millisecond
 	}
 	b := &Bind{
-		engine:    engine,
-		cache:     newKeyCache(engine),
-		clock:     NewVirtualClock(),
-		cfg:       cfg,
-		disguises: disguises,
-		carrier:   carrier,
-		replay:    make(map[replayKey]*replay.Filter),
+		engine:         engine,
+		cache:          newKeyCache(engine),
+		clock:          NewVirtualClock(),
+		cfg:            cfg,
+		disguises:      disguises,
+		carrier:        carrier,
+		replay:         make(map[replayKey]*replay.Filter),
+		volumeProfiles: cfg.VolumeProfiles,
 	}
 	b.syncCtl = NewSyncController(b.clock, cfg.VRTC.RTTWindowSize, cfg.VRTC.MaxSlewStep)
 	b.nextSyncAt.Store(b.clock.Now().Add(time.Second).UnixNano())
@@ -921,8 +934,12 @@ func (b *Bind) seal(keys EpochKeys, seq uint64, flags uint8, payload []byte, ini
 			target = m
 		}
 	}
-	if b.cfg.Profile != nil {
-		if p := b.cfg.Profile.PaddedSize(rng, base); p > target {
+	prof := b.cfg.Profile
+	if len(b.volumeProfiles) > 0 {
+		prof = profileForRate(b.volumeProfiles, b.rate.snapshot(), b.cfg.Profile)
+	}
+	if prof != nil {
+		if p := prof.PaddedSize(rng, base); p > target {
 			target = p
 		}
 	}
@@ -967,6 +984,7 @@ func (b *Bind) seal(keys EpochKeys, seq uint64, flags uint8, payload []byte, ini
 	copy(pkt[len(outer):], hdr[:])
 	copy(pkt[len(outer)+HeaderSize:], payload)
 	FillPadding(pkt[base:], b.cfg.PaddingFragments, rng)
+	b.rate.note(target, time.Now())
 	return pkt, nil
 }
 
