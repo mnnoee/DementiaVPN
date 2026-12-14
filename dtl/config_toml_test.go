@@ -45,6 +45,14 @@ rtt_window_size = 8
 max_slew_step = "50ms"
 nts_bootstrap = true
 nts_servers = ["time.cloudflare.com:4460", "nts.netnod.se:4460"]
+
+[ephemeral]
+enabled = true
+role = "client"
+control_addr = "10.200.0.1:7777"
+pool_cidr = "10.200.0.0/24"
+idle_timeout = "30s"
+max_ttl = "1h"
 `
 	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
@@ -89,6 +97,15 @@ nts_servers = ["time.cloudflare.com:4460", "nts.netnod.se:4460"]
 	}
 	if len(cfg.VRTC.NTSServers) != 2 {
 		t.Fatalf("unexpected nts servers: %v", cfg.VRTC.NTSServers)
+	}
+	if !cfg.Ephemeral.Enabled || cfg.Ephemeral.Role != "client" {
+		t.Fatalf("unexpected ephemeral config: %+v", cfg.Ephemeral)
+	}
+	if cfg.Ephemeral.ControlAddr.String() != "10.200.0.1:7777" || cfg.Ephemeral.Pool.String() != "10.200.0.0/24" {
+		t.Fatalf("unexpected ephemeral endpoints: %+v", cfg.Ephemeral)
+	}
+	if cfg.Ephemeral.IdleTimeout != 30*time.Second || cfg.Ephemeral.MaxTTL != time.Hour {
+		t.Fatalf("unexpected ephemeral timeouts: %+v", cfg.Ephemeral)
 	}
 	if _, err := NewBindFromFile(cfgPath); err != nil {
 		t.Fatalf("NewBindFromFile: %v", err)

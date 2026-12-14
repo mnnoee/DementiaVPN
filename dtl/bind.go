@@ -59,6 +59,8 @@ type BindConfig struct {
 	MaxRotationsPerEpoch int
 	// VRTC configures in-band virtual clock synchronization.
 	VRTC VRTCConfig
+	// Ephemeral configures temporary in-RAM WireGuard sessions.
+	Ephemeral EphemeralSettings
 	// Ports is the destination port set used by hopping. When nil it is
 	// derived from Epoch.BasePort/PortSpan.
 	Ports *PortSpec

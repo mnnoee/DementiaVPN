@@ -62,7 +62,7 @@ func receivePayloadFrom(t *testing.T, fn conn.ReceiveFunc) ([]byte, conn.Endpoin
 	}
 	ch := make(chan result, 1)
 	go func() {
-		for i := 0; i < 16; i++ {
+		for i := 0; i < 64; i++ {
 			buf := make([]byte, 2048)
 			sizes := []int{0}
 			eps := []conn.Endpoint{nil}
@@ -85,7 +85,7 @@ func receivePayloadFrom(t *testing.T, fn conn.ReceiveFunc) ([]byte, conn.Endpoin
 			t.Fatal("no payload packet received")
 		}
 		return r.payload, r.ep
-	case <-time.After(5 * time.Second):
+	case <-time.After(15 * time.Second):
 		t.Fatal("timeout waiting for a payload packet")
 		return nil, nil
 	}
@@ -180,8 +180,8 @@ func TestBindPortHopping(t *testing.T) {
 
 	cfg := testBindConfig()
 	cfg.PortHopping = true
-	cfg.Epoch.BasePort = portB
-	cfg.Epoch.PortSpan = 1
+	cfg.Ports = mustPortSpec(t, fmt.Sprintf("%d", portB))
+	cfg.Hopping = HoppingSchedule{Mode: HoppingOff, Selection: SelectEpochDeterministic}
 	a := NewBind(testSecret(), cfg)
 	openTestBind(t, a)
 

@@ -8,16 +8,22 @@
 package main
 
 import (
+	"context"
 	"fmt"
 	"os"
 	"os/signal"
+	"path/filepath"
 	"runtime"
 	"strconv"
+	"time"
 
 	"dementia/conn"
+	"dementia/control"
 	"dementia/device"
 	"dementia/dtl"
+	"dementia/ephemeral"
 	"dementia/ipc"
+	"dementia/session"
 	"dementia/tun"
 	"golang.org/x/sys/unix"
 )
@@ -224,14 +230,19 @@ func main() {
 		return
 	}
 
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
 	var bind conn.Bind = conn.NewDefaultBind()
+	var ephemeralCfg dtl.EphemeralSettings
 	if configPath := os.Getenv(ENV_DEMENTIA_CONFIG); configPath != "" {
-		dementiaBind, err := dtl.NewBindFromFile(configPath)
+		secret, cfg, err := dtl.LoadBindConfig(configPath)
 		if err != nil {
 			logger.Errorf("Failed to load Dementia config: %v", err)
 			os.Exit(ExitSetupFailed)
 		}
-		bind = dementiaBind
+		bind = dtl.NewBind(secret, cfg)
+		ephemeralCfg = cfg.Ephemeral
 	}
 
 	device := device.NewDevice(tdev, bind, logger)
@@ -259,6 +270,57 @@ func main() {
 	}()
 
 	logger.Verbosef("UAPI listener started")
+
+	// Ephemeral in-RAM sessions: the server hands out temporary keys over the
+	// in-tunnel control channel, the client switches its live device to them.
+	if ephemeralCfg.Enabled {
+		uapiPath := filepath.Join("/var/run/wireguard", interfaceName+".sock")
+		switch ephemeralCfg.Role {
+		case "server":
+			if !ephemeralCfg.Pool.IsValid() || !ephemeralCfg.ControlAddr.IsValid() {
+				logger.Errorf("Ephemeral server needs pool_cidr and control_addr")
+				break
+			}
+			manager := ephemeral.NewManager(uapiPath, ephemeralCfg.Pool, ephemeralCfg.MaxTTL)
+			defer manager.Close()
+			alloc := control.ManagerAllocator{Manager: manager}
+			go func() {
+				// The TUN address is assigned after the daemon starts, so the
+				// control socket may not be bindable yet.
+				for {
+					srv, err := control.NewServer(ephemeralCfg.ControlAddr, alloc)
+					if err == nil {
+						defer srv.Close()
+						if serr := srv.Serve(); serr != nil {
+							logger.Errorf("Ephemeral control server stopped: %v", serr)
+						}
+						return
+					}
+					select {
+					case <-ctx.Done():
+						return
+					case <-time.After(time.Second):
+					}
+				}
+			}()
+		case "client":
+			if !ephemeralCfg.ControlAddr.IsValid() {
+				logger.Errorf("Ephemeral client needs control_addr")
+				break
+			}
+			go func() {
+				err := session.Run(ctx, session.Config{
+					ControlAddr: ephemeralCfg.ControlAddr,
+					UAPIPath:    uapiPath,
+					AddrSetter:  session.IPAddrSetter{Interface: interfaceName},
+					Logf:        logger.Verbosef,
+				})
+				if err != nil {
+					logger.Errorf("Ephemeral session failed: %v", err)
+				}
+			}()
+		}
+	}
 
 	// wait for program to terminate
 

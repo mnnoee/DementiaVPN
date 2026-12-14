@@ -4,6 +4,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"strings"
@@ -61,6 +62,24 @@ type TomlConfig struct {
 			NTSServers      []string `toml:"nts_servers"`
 		} `toml:"vrtc"`
 	} `toml:"dtl"`
+	Ephemeral struct {
+		Enabled     bool   `toml:"enabled"`
+		Role        string `toml:"role"`
+		ControlAddr string `toml:"control_addr"`
+		PoolCIDR    string `toml:"pool_cidr"`
+		IdleTimeout string `toml:"idle_timeout"`
+		MaxTTL      string `toml:"max_ttl"`
+	} `toml:"ephemeral"`
+}
+
+// EphemeralSettings is the parsed [ephemeral] section.
+type EphemeralSettings struct {
+	Enabled     bool
+	Role        string // "server" or "client"
+	ControlAddr netip.AddrPort
+	Pool        netip.Prefix
+	IdleTimeout time.Duration
+	MaxTTL      time.Duration
 }
 
 // LoadBindConfig reads a TOML config (primary format) or a legacy JSON one.
@@ -138,6 +157,44 @@ func BindConfigFromTOML(path string) ([]byte, BindConfig, error) {
 	}
 	if cfg.VRTC.MaxSlewStep, err = parseDurationField("max_slew_step", vrtc.MaxSlewStep); err != nil {
 		return nil, BindConfig{}, err
+	}
+
+	eph := tc.Ephemeral
+	cfg.Ephemeral = EphemeralSettings{
+		Enabled: eph.Enabled,
+		Role:    eph.Role,
+	}
+	if cfg.Ephemeral.Role == "" {
+		cfg.Ephemeral.Role = "server"
+	}
+	if cfg.Ephemeral.Role != "server" && cfg.Ephemeral.Role != "client" {
+		return nil, BindConfig{}, fmt.Errorf("dtl: ephemeral role must be server or client")
+	}
+	if eph.ControlAddr != "" {
+		ap, err := netip.ParseAddrPort(eph.ControlAddr)
+		if err != nil {
+			return nil, BindConfig{}, fmt.Errorf("dtl: control_addr: %w", err)
+		}
+		cfg.Ephemeral.ControlAddr = ap
+	}
+	if eph.PoolCIDR != "" {
+		p, err := netip.ParsePrefix(eph.PoolCIDR)
+		if err != nil {
+			return nil, BindConfig{}, fmt.Errorf("dtl: pool_cidr: %w", err)
+		}
+		cfg.Ephemeral.Pool = p
+	}
+	if cfg.Ephemeral.IdleTimeout, err = parseDurationField("idle_timeout", eph.IdleTimeout); err != nil {
+		return nil, BindConfig{}, err
+	}
+	if cfg.Ephemeral.MaxTTL, err = parseDurationField("max_ttl", eph.MaxTTL); err != nil {
+		return nil, BindConfig{}, err
+	}
+	if cfg.Ephemeral.MaxTTL <= 0 {
+		cfg.Ephemeral.MaxTTL = time.Hour
+	}
+	if cfg.Ephemeral.IdleTimeout <= 0 {
+		cfg.Ephemeral.IdleTimeout = 30 * time.Second
 	}
 
 	if pf := tc.DTL.Padding.ProfilesFile; pf != "" {
