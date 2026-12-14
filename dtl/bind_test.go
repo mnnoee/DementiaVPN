@@ -1221,3 +1221,20 @@ func TestQUICUsesCanonicalPort(t *testing.T) {
 		t.Fatalf("QUIC destination port = %d, want 443", got)
 	}
 }
+
+// TestForceDisablesFailback: tcp_fallback.force pins the client to TCP; the
+// soft UDP probe must not switch it back behind the user's back.
+func TestForceDisablesFailback(t *testing.T) {
+	b := NewBind(testSecret(), BindConfig{
+		TCPFallback: TCPFallbackConfig{Enabled: true, Force: true, SelfSNI: "vpn.test.lab", SendQueueSize: 8},
+	})
+	defer b.Close()
+	if !b.tcpOnly() {
+		t.Fatal("Force=true did not select the TCP carrier")
+	}
+	b.lastPeer.Store(&Endpoint{AddrPort: netip.MustParseAddrPort("127.0.0.1:9")})
+	b.maybeFailbackToUDP()
+	if b.lastFailbackProbe.Load() != 0 {
+		t.Fatal("failback probe started despite Force=true")
+	}
+}

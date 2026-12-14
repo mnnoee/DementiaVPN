@@ -405,7 +405,7 @@ func (b *Bind) maybeSwitchToTCP() {
 // active and returns to UDP as soon as it answers. The probe is a time-sync
 // request on a throwaway socket; it never touches the live TCP session.
 func (b *Bind) maybeFailbackToUDP() {
-	if !b.cfg.TCPFallback.Enabled || !b.tcpOnly() {
+	if !b.cfg.TCPFallback.Enabled || !b.tcpOnly() || b.cfg.TCPFallback.Force {
 		return
 	}
 	if b.cfg.TCPFallback.ListenAddr.IsValid() {
