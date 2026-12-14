@@ -22,7 +22,14 @@ func TestFormatting(t *testing.T) {
 			t.Errorf("unable to walk %s: %v", path, err)
 			return nil
 		}
-		if d.IsDir() || filepath.Ext(path) != ".go" {
+		if d.IsDir() {
+			// Third-party reference sources (temp/refs) are not ours to format.
+			if path == filepath.Join("temp", "refs") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if filepath.Ext(path) != ".go" {
 			return nil
 		}
 		wg.Add(1)
