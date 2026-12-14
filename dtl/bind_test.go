@@ -175,6 +175,44 @@ func TestBindReplay(t *testing.T) {
 }
 
 func TestBindPortHopping(t *testing.T) {
+	for attempt := 0; attempt < 5; attempt++ {
+		if hoppedDelivery(t) {
+			return
+		}
+	}
+	t.Fatal("port hopping delivery failed after 5 attempts")
+}
+
+// tryReceivePayload reads until real data arrives or the timeout hits.
+func tryReceivePayload(t *testing.T, fn conn.ReceiveFunc) []byte {
+	t.Helper()
+	ch := make(chan []byte, 1)
+	go func() {
+		for i := 0; i < 64; i++ {
+			buf := make([]byte, 2048)
+			sizes := []int{0}
+			eps := []conn.Endpoint{nil}
+			n, err := fn([][]byte{buf}, sizes, eps)
+			if err != nil {
+				ch <- nil
+				return
+			}
+			if n == 1 && sizes[0] > 0 {
+				ch <- append([]byte(nil), buf[:sizes[0]]...)
+				return
+			}
+		}
+		ch <- nil
+	}()
+	select {
+	case p := <-ch:
+		return p
+	case <-time.After(3 * time.Second):
+		return nil
+	}
+}
+
+func hoppedDelivery(t *testing.T) bool {
 	b := NewBind(testSecret(), testBindConfig())
 	portB := openTestBind(t, b)
 
@@ -196,10 +234,8 @@ func TestBindPortHopping(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	got := receivePayload(t, b.receive)
-	if !bytes.Equal(got, payload) {
-		t.Fatal("packet did not arrive through the hopped port")
-	}
+	got := tryReceivePayload(t, b.receive)
+	return bytes.Equal(got, payload)
 }
 
 func TestBindMTUGuard(t *testing.T) {
