@@ -7,7 +7,7 @@
 
 package device
 
-import "golang.zx2c4.com/wireguard/conn"
+import "dementia/conn"
 
 const (
 	QueueStagedSize            = conn.IdealBatchSize

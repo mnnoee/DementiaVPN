@@ -11,10 +11,10 @@ import (
 	"sync/atomic"
 	"time"
 
-	"golang.zx2c4.com/wireguard/conn"
-	"golang.zx2c4.com/wireguard/ratelimiter"
-	"golang.zx2c4.com/wireguard/rwcancel"
-	"golang.zx2c4.com/wireguard/tun"
+	"dementia/conn"
+	"dementia/ratelimiter"
+	"dementia/rwcancel"
+	"dementia/tun"
 )
 
 type Device struct {

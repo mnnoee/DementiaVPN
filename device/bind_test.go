@@ -8,7 +8,7 @@ package device
 import (
 	"errors"
 
-	"golang.zx2c4.com/wireguard/conn"
+	"dementia/conn"
 )
 
 type DummyDatagram struct {
