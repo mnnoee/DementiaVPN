@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
 	"testing"
 	"time"
@@ -325,5 +326,79 @@ func TestDecoyBurstBeforeHandshake(t *testing.T) {
 	got, ok := receiveOne(t, b.receive)
 	if !ok || !bytes.Equal(got, handshake) {
 		t.Fatal("second handshake did not arrive directly")
+	}
+}
+
+func TestSourcePortHoppingRoundTrip(t *testing.T) {
+	cfg := testBindConfig()
+	cfg.SourcePortHopping = true
+	a := NewBind(testSecret(), cfg)
+	openTestBind(t, a)
+	b := NewBind(testSecret(), testBindConfig())
+	portB := openTestBind(t, b)
+	ep := endpointFor(t, b, portB)
+
+	payload := []byte("source hopping payload")
+	if err := a.Send([][]byte{payload}, ep); err != nil {
+		t.Fatal(err)
+	}
+
+	buf := make([]byte, 2048)
+	sizes := []int{0}
+	eps := []conn.Endpoint{nil}
+	n, err := b.receive([][]byte{buf}, sizes, eps)
+	if err != nil || n != 1 {
+		t.Fatalf("receive: n=%d err=%v", n, err)
+	}
+	if !bytes.Equal(buf[:sizes[0]], payload) {
+		t.Fatal("payload mismatch on the server side")
+	}
+
+	// The reply must arrive on the rotated source socket.
+	reply := []byte("reply back")
+	if err := b.Send([][]byte{reply}, eps[0]); err != nil {
+		t.Fatal(err)
+	}
+	got, ok := receiveOne(t, a.receive)
+	if !ok || !bytes.Equal(got, reply) {
+		t.Fatal("reply did not arrive through the hopped source port")
+	}
+}
+
+func TestSocketRotationRetiresOldSockets(t *testing.T) {
+	cfg := testBindConfig()
+	cfg.SourcePortHopping = true
+	a := NewBind(testSecret(), cfg)
+	openTestBind(t, a)
+
+	c100, err := a.socketForEpoch(100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port100 := c100.LocalAddr().(*net.UDPAddr).Port
+	c101, err := a.socketForEpoch(101)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port101 := c101.LocalAddr().(*net.UDPAddr).Port
+	c102, err := a.socketForEpoch(102)
+	if err != nil {
+		t.Fatal(err)
+	}
+	port102 := c102.LocalAddr().(*net.UDPAddr).Port
+
+	if port100 == port101 || port101 == port102 || port100 == port102 {
+		t.Fatalf("source ports did not rotate: %d %d %d", port100, port101, port102)
+	}
+
+	a.mu.Lock()
+	_, kept100 := a.hopper.sockets[c100]
+	_, kept101 := a.hopper.sockets[c101]
+	a.mu.Unlock()
+	if kept100 {
+		t.Fatal("socket from two epochs ago was not retired")
+	}
+	if !kept101 {
+		t.Fatal("previous epoch socket was retired too early")
 	}
 }

@@ -29,6 +29,8 @@ type BindConfig struct {
 	Profile   *TrafficProfile
 	// PortHopping replaces the destination port with the epoch port.
 	PortHopping bool
+	// SourcePortHopping rotates the local UDP source port every epoch.
+	SourcePortHopping bool
 	// ProbeDefense answers unauthenticated packets with cover-service replies.
 	ProbeDefense bool
 	// ProbeRate and ProbeBurst bound cover replies per second. Defaults: 10/s, burst 20.
@@ -50,9 +52,11 @@ type Bind struct {
 	cache  *keyCache
 	cfg    BindConfig
 
-	mu   sync.Mutex
-	udp  *net.UDPConn
-	mark uint32
+	mu      sync.Mutex
+	udp     *net.UDPConn
+	hopper  *hopper
+	mark    uint32
+	bufPool sync.Pool
 
 	seq atomic.Uint64
 
@@ -100,19 +104,24 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 		}
 	}
 	engine := NewEpochEngine(masterSecret, cfg.Epoch)
-	return &Bind{
+	b := &Bind{
 		engine: engine,
 		cache:  newKeyCache(engine),
 		cfg:    cfg,
 		replay: make(map[replayKey]*replay.Filter),
 	}
+	b.bufPool.New = func() any {
+		buf := make([]byte, 2048)
+		return &buf
+	}
+	return b
 }
 
 // Open binds a UDP socket on port (zero picks an ephemeral port).
 func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.udp != nil {
+	if b.udp != nil || b.hopper != nil {
 		return nil, 0, conn.ErrBindAlreadyOpen
 	}
 	udp, err := net.ListenUDP("udp", &net.UDPAddr{Port: int(port)})
@@ -125,7 +134,13 @@ func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 			return nil, 0, err
 		}
 	}
-	b.udp = udp
+	if b.cfg.SourcePortHopping {
+		h := newHopper(udp, b.cache.currentKeys(time.Now()).EpochID)
+		b.hopper = h
+		b.startReader(udp, h)
+	} else {
+		b.udp = udp
+	}
 	actual := udp.LocalAddr().(*net.UDPAddr).Port
 	return []conn.ReceiveFunc{b.receive}, uint16(actual), nil
 }
@@ -134,11 +149,18 @@ func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 func (b *Bind) Close() error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	if b.udp == nil {
-		return nil
+	var err error
+	if b.hopper != nil {
+		close(b.hopper.done)
+		for c := range b.hopper.sockets {
+			c.Close()
+		}
+		b.hopper = nil
 	}
-	err := b.udp.Close()
-	b.udp = nil
+	if b.udp != nil {
+		err = b.udp.Close()
+		b.udp = nil
+	}
 	return err
 }
 
@@ -147,10 +169,17 @@ func (b *Bind) SetMark(mark uint32) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.mark = mark
-	if b.udp == nil {
-		return nil
+	if b.udp != nil {
+		return applyMark(b.udp, mark)
 	}
-	return applyMark(b.udp, mark)
+	if b.hopper != nil {
+		for c := range b.hopper.sockets {
+			if err := applyMark(c, mark); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
 
 // BatchSize reports how many datagrams Send may receive at once.
@@ -177,11 +206,20 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 		dst = netip.AddrPortFrom(dst.Addr(), keys.ActivePort)
 	}
 
-	b.mu.Lock()
-	udp := b.udp
-	b.mu.Unlock()
-	if udp == nil {
-		return net.ErrClosed
+	var udp *net.UDPConn
+	if b.cfg.SourcePortHopping {
+		var err error
+		udp, err = b.socketForEpoch(keys.EpochID)
+		if err != nil {
+			return err
+		}
+	} else {
+		b.mu.Lock()
+		udp = b.udp
+		b.mu.Unlock()
+		if udp == nil {
+			return net.ErrClosed
+		}
 	}
 	for _, buf := range bufs {
 		if b.cfg.DecoyBurst > 0 && isHandshakeInitiation(buf) && b.claimHandshakeBurst() {
@@ -213,7 +251,11 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 func (b *Bind) receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
 	b.mu.Lock()
 	udp := b.udp
+	hopper := b.hopper
 	b.mu.Unlock()
+	if hopper != nil {
+		return b.receiveHopped(hopper, bufs, sizes, eps)
+	}
 	if udp == nil {
 		return 0, net.ErrClosed
 	}
