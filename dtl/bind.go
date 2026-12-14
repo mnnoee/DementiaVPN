@@ -39,6 +39,12 @@ type BindConfig struct {
 	// DecoyBurst sends this many decoy packets before a WireGuard handshake
 	// initiation (at most once per five seconds). Zero disables it.
 	DecoyBurst int
+	// ChaosTraffic sends background decoys on a lognormal schedule while the
+	// tunnel is idle.
+	ChaosTraffic bool
+	// ChaosMinMS and ChaosMaxMS bound the decoy interval. Defaults: 150, 2400.
+	ChaosMinMS int
+	ChaosMaxMS int
 	// PaddingFragments are real packet snippets used to fill padding.
 	PaddingFragments [][]byte
 	// MaxPacketSize caps the outer UDP payload. Zero means MaxUDPPayload.
@@ -66,6 +72,12 @@ type Bind struct {
 	probeSeq    atomic.Uint64
 
 	lastHandshake atomic.Int64
+	lastSend      atomic.Int64
+	lastPeer      atomic.Pointer[Endpoint]
+
+	chaosMu   sync.Mutex
+	chaosDone chan struct{}
+	chaosWG   sync.WaitGroup
 
 	replayMu sync.Mutex
 	replay   map[replayKey]*replay.Filter
@@ -97,6 +109,17 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 	}
 	if cfg.ProbeBurst <= 0 {
 		cfg.ProbeBurst = 20
+	}
+	if cfg.ChaosTraffic {
+		if cfg.ChaosMinMS <= 0 {
+			cfg.ChaosMinMS = 150
+		}
+		if cfg.ChaosMaxMS < cfg.ChaosMinMS {
+			cfg.ChaosMaxMS = 2400
+		}
+		if cfg.ChaosMaxMS < cfg.ChaosMinMS {
+			cfg.ChaosMaxMS = cfg.ChaosMinMS
+		}
 	}
 	if len(cfg.PaddingFragments) == 0 {
 		for i := range cfg.Templates {
@@ -141,12 +164,14 @@ func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	} else {
 		b.udp = udp
 	}
+	b.startChaos()
 	actual := udp.LocalAddr().(*net.UDPAddr).Port
 	return []conn.ReceiveFunc{b.receive}, uint16(actual), nil
 }
 
 // Close closes the UDP socket.
 func (b *Bind) Close() error {
+	b.stopChaos()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	var err error
@@ -206,21 +231,12 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 		dst = netip.AddrPortFrom(dst.Addr(), keys.ActivePort)
 	}
 
-	var udp *net.UDPConn
-	if b.cfg.SourcePortHopping {
-		var err error
-		udp, err = b.socketForEpoch(keys.EpochID)
-		if err != nil {
-			return err
-		}
-	} else {
-		b.mu.Lock()
-		udp = b.udp
-		b.mu.Unlock()
-		if udp == nil {
-			return net.ErrClosed
-		}
+	udp, err := b.sendSocket(keys.EpochID)
+	if err != nil {
+		return err
 	}
+	b.lastPeer.Store(e)
+	b.lastSend.Store(time.Now().UnixNano())
 	for _, buf := range bufs {
 		if b.cfg.DecoyBurst > 0 && isHandshakeInitiation(buf) && b.claimHandshakeBurst() {
 			for i := 0; i < b.cfg.DecoyBurst; i++ {
@@ -277,6 +293,20 @@ func (b *Bind) receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, er
 	copy(bufs[0], inner)
 	sizes[0] = len(inner)
 	return 1, nil
+}
+
+// sendSocket returns the UDP socket that should carry traffic of the given
+// epoch, honoring source port hopping.
+func (b *Bind) sendSocket(epoch uint64) (*net.UDPConn, error) {
+	if b.cfg.SourcePortHopping {
+		return b.socketForEpoch(epoch)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.udp == nil {
+		return nil, net.ErrClosed
+	}
+	return b.udp, nil
 }
 
 // seal wraps a WireGuard payload into an outer mimic header, an encrypted
