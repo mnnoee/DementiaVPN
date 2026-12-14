@@ -1,2 +1,5 @@
 # Временные файлы проекта
 temp/
+
+# Собранный бинарник wireguard-go
+wireguard-go
