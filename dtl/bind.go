@@ -392,6 +392,7 @@ func (b *Bind) maybeSwitchToTCP() {
 		SendQueueSize: b.cfg.TCPFallback.SendQueueSize,
 		IdleTimeout:   b.cfg.TCPFallback.IdleTimeout,
 		Engine:        b.engine,
+		DialAddr:      b.cfg.TCPFallback.RemoteAddr,
 	})
 	if _, err := tcp.Open(0); err != nil {
 		_ = tcp.Close()

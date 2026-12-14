@@ -116,9 +116,19 @@ func TestTCPCarrierDialAddrOverride(t *testing.T) {
 	if err := cli.SendTo([]byte("hello multi-ip"), udpEndpoint); err != nil {
 		t.Fatal(err)
 	}
-	got, _ := receiveTCP(t, srv)
+	got, ep := receiveTCP(t, srv)
 	if string(got) != "hello multi-ip" {
 		t.Fatalf("server received %q", got)
+	}
+	if err := srv.SendTo([]byte("world multi-ip"), ep.AddrPort); err != nil {
+		t.Fatal(err)
+	}
+	got, clientEP := receiveTCP(t, cli)
+	if string(got) != "world multi-ip" {
+		t.Fatalf("client received %q", got)
+	}
+	if clientEP == nil || clientEP.AddrPort != udpEndpoint {
+		t.Fatalf("client endpoint = %v, want logical UDP endpoint %v", clientEP, udpEndpoint)
 	}
 }
 

@@ -60,6 +60,7 @@ type FileConfig struct {
 		Force              bool   `json:"force"`
 		SelfSNI            string `json:"self_sni"`
 		ListenAddr         string `json:"listen_addr"`
+		RemoteAddr         string `json:"remote_addr"`
 		FallbackAddr       string `json:"fallback_addr"`
 		SendQueueSize      int    `json:"send_queue_size"`
 		FailbackIntervalMS int    `json:"failback_interval_ms"`
@@ -140,6 +141,11 @@ func BindConfigFromFile(path string) ([]byte, BindConfig, error) {
 	if tf.ListenAddr != "" {
 		if ap, err := netip.ParseAddrPort(tf.ListenAddr); err == nil {
 			cfg.TCPFallback.ListenAddr = ap
+		}
+	}
+	if tf.RemoteAddr != "" {
+		if ap, err := netip.ParseAddrPort(tf.RemoteAddr); err == nil {
+			cfg.TCPFallback.RemoteAddr = ap
 		}
 	}
 	if tf.FallbackAddr != "" {

@@ -82,3 +82,18 @@ func TestBindConfigFromFileErrors(t *testing.T) {
 		t.Fatal("short secret accepted")
 	}
 }
+
+func TestJSONTCPRemoteAddr(t *testing.T) {
+	path := writeConfig(t, `{
+		"protocol_version": "dementia-v1",
+		"master_secret_hex": "00112233445566778899aabbccddeeff00112233445566778899aabbccddeeff",
+		"tcp_fallback": {"enabled": true, "remote_addr": "10.20.2.11:443", "self_sni": "dementia.home.arpa"}
+	}`)
+	_, cfg, err := BindConfigFromFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.TCPFallback.RemoteAddr.String(); got != "10.20.2.11:443" {
+		t.Fatalf("remote_addr = %q, want 10.20.2.11:443", got)
+	}
+}

@@ -551,8 +551,10 @@ func (c *TCPCarrier) dialLocked(addr netip.AddrPort) (*tcpPeer, error) {
 	if c.session == nil {
 		return nil, net.ErrClosed
 	}
-	// Multi-IP: the client may be told to reach the TCP carrier on a
-	// different server address than the UDP endpoint.
+	logical := addr
+	// Multi-IP: the logical peer endpoint stays the UDP endpoint; only
+	// the TCP dial target is overridden, so WireGuard, the receive path
+	// and the UDP failback probe keep using the original address.
 	if c.cfg.Role == "client" && c.cfg.DialAddr.IsValid() {
 		addr = c.cfg.DialAddr
 	}
@@ -601,13 +603,13 @@ func (c *TCPCarrier) dialLocked(addr netip.AddrPort) (*tcpPeer, error) {
 	peer := &tcpPeer{
 		carrier: c,
 		session: session,
-		addr:    addr,
+		addr:    logical,
 		conn:    uconn,
 		queue:   make(chan []byte, c.cfg.SendQueueSize),
 		done:    make(chan struct{}),
 		rng:     newPeerRNG(),
 	}
-	c.peers[addr] = peer
+	c.peers[logical] = peer
 	c.startPeer(peer)
 	return peer, nil
 }
