@@ -133,7 +133,6 @@ type Bind struct {
 	epochRotations     atomic.Int32
 	rotationEpoch      atomic.Uint64
 	metrics            linkMetrics
-	closed             atomic.Bool
 
 	chaosMu   sync.Mutex
 	chaosDone chan struct{}
@@ -344,12 +343,15 @@ func (b *Bind) maybeSwitchToTCP() {
 		SendQueueSize: b.cfg.TCPFallback.SendQueueSize,
 		Engine:        b.engine,
 	})
+	if _, err := tcp.Open(0); err != nil {
+		_ = tcp.Close()
+		return
+	}
 	b.setCarrier(tcp)
 }
 
 // Open binds the carrier on port (zero picks an ephemeral port).
 func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
-	b.closed.Store(false)
 	actual, err := b.getCarrier().Open(port)
 	if err != nil {
 		return nil, 0, err
@@ -368,7 +370,6 @@ func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 
 // Close closes the carrier and stops background goroutines.
 func (b *Bind) Close() error {
-	b.closed.Store(true)
 	b.stopBackground()
 	return b.getCarrier().Close()
 }
@@ -464,15 +465,17 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 func (b *Bind) receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
 	var n int
 	for {
+		c := b.getCarrier()
 		var err error
-		n, err = b.getCarrier().Receive(bufs, sizes, eps)
+		n, err = c.Receive(bufs, sizes, eps)
 		if err == nil {
 			break
 		}
 		// A carrier swap (UDP -> TCP fallback) closes the old transport
 		// under the receive loop. Keep reading from the new one instead of
-		// letting the device's receive routine exit for good.
-		if !b.closed.Load() && errors.Is(err, net.ErrClosed) {
+		// letting the device's receive routine exit for good. A plain
+		// Close/Open cycle (BindUpdate) keeps the same carrier: return then.
+		if errors.Is(err, net.ErrClosed) && b.getCarrier() != c {
 			continue
 		}
 		return n, err
@@ -969,13 +972,14 @@ type dualCarrier struct {
 	udp *UDPCarrier
 	tcp *TCPCarrier
 
-	recv      chan dualInbound
-	done      chan struct{}
-	closeOnce sync.Once
-	wg        sync.WaitGroup
-
-	mu    sync.Mutex
-	peers map[netip.AddrPort]peerRoute
+	// The device may Close and re-Open a bind (UAPI listen_port), so the
+	// receive generation is recreated on every Open.
+	mu     sync.Mutex
+	recv   chan dualInbound
+	done   chan struct{}
+	closed bool
+	wg     sync.WaitGroup
+	peers  map[netip.AddrPort]peerRoute
 }
 
 var _ Carrier = (*dualCarrier)(nil)
@@ -984,8 +988,6 @@ func newDualCarrier(udp *UDPCarrier, tcp *TCPCarrier) *dualCarrier {
 	return &dualCarrier{
 		udp:   udp,
 		tcp:   tcp,
-		recv:  make(chan dualInbound, 1024),
-		done:  make(chan struct{}),
 		peers: make(map[netip.AddrPort]peerRoute),
 	}
 }
@@ -997,23 +999,33 @@ func (d *dualCarrier) Open(port uint16) (uint16, error) {
 	if err != nil {
 		return 0, err
 	}
+	d.tcp.mu.Lock()
 	if d.tcp.cfg.ListenAddr.IsValid() && d.tcp.cfg.ListenAddr.Port() == 0 {
 		d.tcp.cfg.ListenAddr = netip.AddrPortFrom(d.tcp.cfg.ListenAddr.Addr(), actual)
 	}
+	d.tcp.mu.Unlock()
 	if _, err := d.tcp.Open(actual); err != nil {
 		_ = d.udp.Close()
 		return 0, err
 	}
+	recv := make(chan dualInbound, 1024)
+	done := make(chan struct{})
+	d.mu.Lock()
+	d.recv = recv
+	d.done = done
+	d.closed = false
 	d.wg.Add(2)
-	go d.pump(d.udp, transportUDP)
-	go d.pump(d.tcp, transportTCP)
+	d.mu.Unlock()
+	go d.pump(d.udp, transportUDP, recv, done)
+	go d.pump(d.tcp, transportTCP, recv, done)
 	return actual, nil
 }
 
 // pump reads one transport until it is closed and forwards datagrams to the
 // shared channel. When the device is not keeping up packets are dropped, as
-// on the individual carriers.
-func (d *dualCarrier) pump(c Carrier, via transportKind) {
+// on the individual carriers. Channels are passed per generation so a
+// reopened carrier never shares state with an older pump.
+func (d *dualCarrier) pump(c Carrier, via transportKind, recv chan dualInbound, done <-chan struct{}) {
 	defer d.wg.Done()
 	buf := make([]byte, 65535)
 	sizes := []int{0}
@@ -1033,8 +1045,8 @@ func (d *dualCarrier) pump(c Carrier, via transportKind) {
 		payload := make([]byte, sizes[0])
 		copy(payload, buf[:sizes[0]])
 		select {
-		case d.recv <- dualInbound{payload: payload, addr: ep.AddrPort, via: via}:
-		case <-d.done:
+		case recv <- dualInbound{payload: payload, addr: ep.AddrPort, via: via}:
+		case <-done:
 			return
 		default: // device is not keeping up: drop
 		}
@@ -1042,16 +1054,24 @@ func (d *dualCarrier) pump(c Carrier, via transportKind) {
 }
 
 func (d *dualCarrier) Close() error {
+	d.mu.Lock()
+	if d.closed {
+		d.mu.Unlock()
+		return nil
+	}
+	d.closed = true
+	done := d.done
+	d.mu.Unlock()
+	if done != nil {
+		close(done)
+	}
 	var err error
-	d.closeOnce.Do(func() {
-		close(d.done)
-		if e := d.tcp.Close(); e != nil {
-			err = e
-		}
-		if e := d.udp.Close(); e != nil && err == nil {
-			err = e
-		}
-	})
+	if e := d.tcp.Close(); e != nil {
+		err = e
+	}
+	if e := d.udp.Close(); e != nil && err == nil {
+		err = e
+	}
 	d.wg.Wait()
 	return err
 }
@@ -1067,13 +1087,19 @@ func (d *dualCarrier) Receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (
 	if len(bufs) == 0 {
 		return 0, nil
 	}
+	d.mu.Lock()
+	recv, done := d.recv, d.done
+	d.mu.Unlock()
+	if recv == nil {
+		return 0, net.ErrClosed
+	}
 	select {
-	case pkt := <-d.recv:
+	case pkt := <-recv:
 		n := copy(bufs[0], pkt.payload)
 		sizes[0] = n
 		eps[0] = &Endpoint{AddrPort: pkt.addr, via: pkt.via}
 		return 1, nil
-	case <-d.done:
+	case <-done:
 		return 0, net.ErrClosed
 	}
 }

@@ -61,8 +61,17 @@ type tcpInbound struct {
 	addr    netip.AddrPort
 }
 
+// tcpSession is one Open/Close generation of the carrier. The device may
+// reopen a bind (UAPI listen_port), so goroutines get their generation
+// explicitly instead of reading mutable carrier fields.
+type tcpSession struct {
+	recv chan tcpInbound
+	done chan struct{}
+}
+
 type tcpPeer struct {
 	carrier *TCPCarrier
+	session *tcpSession
 	addr    netip.AddrPort
 	conn    net.Conn
 	queue   chan []byte
@@ -74,7 +83,7 @@ func (p *tcpPeer) close() {
 	p.once.Do(func() {
 		close(p.done)
 		p.conn.Close()
-		p.carrier.removePeer(p.addr)
+		p.carrier.removePeer(p)
 	})
 }
 
@@ -84,15 +93,12 @@ type TCPCarrier struct {
 	cfg       TCPCarrierConfig
 	tlsServer *tls.Config
 
-	mu     sync.Mutex
-	ln     net.Listener
-	peers  map[netip.AddrPort]*tcpPeer
-	mark   uint32
-	closed bool
-
-	recv      chan tcpInbound
-	done      chan struct{}
-	closeOnce sync.Once
+	mu      sync.Mutex
+	ln      net.Listener
+	peers   map[netip.AddrPort]*tcpPeer
+	mark    uint32
+	closed  bool
+	session *tcpSession
 
 	replayMu sync.Mutex
 	replay   map[[32]byte]time.Time
@@ -110,8 +116,6 @@ func NewTCPCarrier(cfg TCPCarrierConfig) *TCPCarrier {
 	c := &TCPCarrier{
 		cfg:    cfg,
 		peers:  make(map[netip.AddrPort]*tcpPeer),
-		recv:   make(chan tcpInbound, 1024),
-		done:   make(chan struct{}),
 		replay: make(map[[32]byte]time.Time),
 	}
 	if cert, err := selfSignedCert(cfg.SelfSNI); err == nil {
@@ -174,15 +178,27 @@ func (c *TCPCarrier) freshRandom(random [32]byte) bool {
 	return true
 }
 
-func (c *TCPCarrier) removePeer(addr netip.AddrPort) {
+func (c *TCPCarrier) removePeer(p *tcpPeer) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	delete(c.peers, addr)
+	if c.peers[p.addr] == p {
+		delete(c.peers, p.addr)
+	}
 }
 
-// Open starts the TLS listener in server role. The client role has no
-// listener: connections are dialed lazily by SendTo.
+// Open starts a fresh session and, in server role, the TLS listener. The
+// client role has no listener: connections are dialed lazily by SendTo.
 func (c *TCPCarrier) Open(port uint16) (uint16, error) {
+	c.mu.Lock()
+	if c.session != nil {
+		c.mu.Unlock()
+		return 0, conn.ErrBindAlreadyOpen
+	}
+	c.session = &tcpSession{recv: make(chan tcpInbound, 1024), done: make(chan struct{})}
+	c.peers = make(map[netip.AddrPort]*tcpPeer)
+	c.closed = false
+	c.mu.Unlock()
+
 	if c.cfg.Role != "server" {
 		return port, nil
 	}
@@ -193,6 +209,9 @@ func (c *TCPCarrier) Open(port uint16) (uint16, error) {
 	lc := net.ListenConfig{Control: tcpControl(0)}
 	ln, err := lc.Listen(context.Background(), "tcp", addr.String())
 	if err != nil {
+		c.mu.Lock()
+		c.session = nil
+		c.mu.Unlock()
 		return 0, err
 	}
 	c.mu.Lock()
@@ -238,21 +257,26 @@ func (c *TCPCarrier) handleInbound(conn net.Conn) {
 		conn.Close()
 		return
 	}
+	c.mu.Lock()
+	if c.closed || c.session == nil {
+		c.mu.Unlock()
+		conn.Close()
+		return
+	}
 	peer := &tcpPeer{
 		carrier: c,
+		session: c.session,
 		addr:    remote,
 		conn:    tlsConn,
 		queue:   make(chan []byte, c.cfg.SendQueueSize),
 		done:    make(chan struct{}),
 	}
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
-		peer.close()
-		return
-	}
+	old := c.peers[remote]
 	c.peers[remote] = peer
 	c.mu.Unlock()
+	if old != nil && old != peer {
+		old.close()
+	}
 	c.startPeer(peer)
 }
 
@@ -445,6 +469,10 @@ func (c *TCPCarrier) peerFor(addr netip.AddrPort) (*tcpPeer, error) {
 }
 
 func (c *TCPCarrier) dialLocked(addr netip.AddrPort) (*tcpPeer, error) {
+	if c.session == nil {
+		return nil, net.ErrClosed
+	}
+	session := c.session
 	d := net.Dialer{Timeout: 5 * time.Second, Control: tcpControl(c.mark)}
 	raw, err := d.Dial("tcp", addr.String())
 	if err != nil {
@@ -488,6 +516,7 @@ func (c *TCPCarrier) dialLocked(addr netip.AddrPort) (*tcpPeer, error) {
 	}
 	peer := &tcpPeer{
 		carrier: c,
+		session: session,
 		addr:    addr,
 		conn:    uconn,
 		queue:   make(chan []byte, c.cfg.SendQueueSize),
@@ -521,8 +550,8 @@ func (c *TCPCarrier) startPeer(p *tcpPeer) {
 				return
 			}
 			select {
-			case c.recv <- tcpInbound{payload: payload, addr: p.addr}:
-			case <-c.done:
+			case p.session.recv <- tcpInbound{payload: payload, addr: p.addr}:
+			case <-p.session.done:
 				return
 			default: // device is not keeping up: drop
 			}
@@ -581,13 +610,19 @@ func (c *TCPCarrier) Receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (i
 	if len(bufs) == 0 {
 		return 0, nil
 	}
+	c.mu.Lock()
+	s := c.session
+	c.mu.Unlock()
+	if s == nil {
+		return 0, net.ErrClosed
+	}
 	select {
-	case pkt := <-c.recv:
+	case pkt := <-s.recv:
 		n := copy(bufs[0], pkt.payload)
 		sizes[0] = n
 		eps[0] = &Endpoint{AddrPort: pkt.addr}
 		return 1, nil
-	case <-c.done:
+	case <-s.done:
 		return 0, net.ErrClosed
 	}
 }
@@ -624,14 +659,18 @@ func (c *TCPCarrier) Prepare() error  { return nil }
 func (c *TCPCarrier) Activate() error { return c.Rotate() }
 
 func (c *TCPCarrier) Close() error {
-	c.closeOnce.Do(func() { close(c.done) })
 	c.mu.Lock()
+	s := c.session
+	c.session = nil
 	ln := c.ln
 	c.ln = nil
 	peers := c.peers
 	c.peers = nil
 	c.closed = true
 	c.mu.Unlock()
+	if s != nil {
+		close(s.done)
+	}
 	if ln != nil {
 		_ = ln.Close()
 	}

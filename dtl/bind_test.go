@@ -818,6 +818,60 @@ func TestReceiveSurvivesCarrierSwitch(t *testing.T) {
 	}
 }
 
+// TestCarrierReopenAfterClose mirrors device.BindUpdate: the same Bind (and
+// the same carrier objects) is closed and reopened when listen_port is set.
+func TestCarrierReopenAfterClose(t *testing.T) {
+	srv := NewBind(testSecret(), BindConfig{
+		Epoch: testEpochConfig(),
+		TCPFallback: TCPFallbackConfig{
+			Enabled:    true,
+			SelfSNI:    "vpn.test.lab",
+			ListenAddr: netip.MustParseAddrPort("127.0.0.1:0"),
+		},
+	})
+	if _, _, err := srv.Open(0); err != nil {
+		t.Fatal(err)
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	// Reopen: the old closeOnce/done state deadlocked here.
+	type openResult struct {
+		port uint16
+		err  error
+	}
+	ch := make(chan openResult, 1)
+	go func() {
+		_, port, err := srv.Open(0)
+		ch <- openResult{port: port, err: err}
+	}()
+	var port uint16
+	select {
+	case r := <-ch:
+		if r.err != nil {
+			t.Fatal(r.err)
+		}
+		port = r.port
+	case <-time.After(5 * time.Second):
+		t.Fatal("reopen after close hung")
+	}
+
+	// The reopened carrier still moves packets.
+	cli := NewBind(testSecret(), testBindConfig())
+	openTestBind(t, cli)
+	payload := []byte("after reopen")
+	if err := cli.Send([][]byte{payload}, endpointFor(t, srv, port)); err != nil {
+		t.Fatal(err)
+	}
+	if got := receivePayload(t, srv.receive); !bytes.Equal(got, payload) {
+		t.Fatalf("server got %q after reopen", got)
+	}
+	if err := srv.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestDualCarrierCloseStopsPumps(t *testing.T) {
 	srv := NewBind(testSecret(), BindConfig{
 		Epoch: testEpochConfig(),
