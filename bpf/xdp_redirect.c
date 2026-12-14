@@ -102,6 +102,9 @@ struct cfg_t {
 	// Per-source packet budget; rate_pps == 0 disables it.
 	__u32 rate_pps;
 	__u32 rate_burst;
+	// When set, the pool comes from the port bitmap instead of start/end
+	// plus canonical, so any PortSpec is supported.
+	__u32 use_bitmap;
 };
 
 struct rate_state {
@@ -122,6 +125,14 @@ struct {
 	__type(key, __u32);
 	__type(value, struct cfg_t);
 } cfg SEC(".maps");
+
+// 65536-bit port set, one bit per UDP port (2048 words of 32 bits = 8 KiB).
+struct {
+	__uint(type, BPF_MAP_TYPE_ARRAY);
+	__uint(max_entries, 2048);
+	__type(key, __u32);
+	__type(value, __u32);
+} port_bitmap SEC(".maps");
 
 struct {
 	__uint(type, BPF_MAP_TYPE_LRU_HASH);
@@ -206,15 +217,22 @@ int xdp_dementia_redirect(struct xdp_md *ctx) {
 		return XDP_PASS;
 
 	__u16 dport = bswap16(udp->dest);
-	int match = dport >= conf->start && dport < conf->end;
-	if (!match) {
-		for (int i = 0; i < 8; i++) {
-			__u32 p = conf->canonical[i];
-			if (p == 0)
-				break;
-			if (dport == p) {
-				match = 1;
-				break;
+	int match;
+	if (conf->use_bitmap) {
+		__u32 word_idx = dport >> 5;
+		__u32 *word = bpf_map_lookup_elem(&port_bitmap, &word_idx);
+		match = word && (*word & (1u << (dport & 31)));
+	} else {
+		match = dport >= conf->start && dport < conf->end;
+		if (!match) {
+			for (int i = 0; i < 8; i++) {
+				__u32 p = conf->canonical[i];
+				if (p == 0)
+					break;
+				if (dport == p) {
+					match = 1;
+					break;
+				}
 			}
 		}
 	}

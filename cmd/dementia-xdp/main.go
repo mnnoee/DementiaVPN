@@ -18,6 +18,8 @@ import (
 	"strings"
 	"syscall"
 
+	"dementia/dtl"
+
 	"github.com/cilium/ebpf"
 	"github.com/cilium/ebpf/link"
 )
@@ -32,7 +34,13 @@ type config struct {
 	Canonical [8]uint32
 	RatePPS   uint32
 	RateBurst uint32
+	UseBitmap uint32
 }
+
+// portSet is the 65536-bit port set loaded into the XDP bitmap map.
+type portSet [2048]uint32
+
+func (s *portSet) add(p uint16) { s[p>>5] |= 1 << (p & 31) }
 
 func parseCanonical(spec string) ([8]uint32, error) {
 	var ports [8]uint32
@@ -62,6 +70,7 @@ func main() {
 	end := flag.Uint("end", 22000, "one past the last port of the hopping pool")
 	target := flag.Uint("target", 51820, "local daemon UDP port")
 	canonical := flag.String("canonical", "53,123,161,443,5060,5683", "comma-separated canonical UDP ports to redirect")
+	portsSpec := flag.String("ports", "", "port pool as any PortSpec (e.g. \"443,1024-2048,20000-30000\"); overrides -start/-end/-canonical")
 	ratePPS := flag.Uint("rate-pps", 50000, "per-source packet budget in packets/s (0 disables)")
 	rateBurst := flag.Uint("rate-burst", 100000, "per-source token bucket burst")
 	flag.Parse()
@@ -69,9 +78,27 @@ func main() {
 		fmt.Fprintln(os.Stderr, "dementia-xdp: -iface is required")
 		os.Exit(1)
 	}
-	if *start >= *end || *end > 65535 || *target == 0 || *target > 65535 {
+	if (*start >= *end || *end > 65535) && *portsSpec == "" {
 		fmt.Fprintln(os.Stderr, "dementia-xdp: invalid port configuration")
 		os.Exit(1)
+	}
+	if *target == 0 || *target > 65535 {
+		fmt.Fprintln(os.Stderr, "dementia-xdp: invalid target port")
+		os.Exit(1)
+	}
+	var bitmap portSet
+	useBitmap := *portsSpec != ""
+	if useBitmap {
+		spec, err := dtl.ParsePortSpec(*portsSpec)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "dementia-xdp: ports: %v\n", err)
+			os.Exit(1)
+		}
+		for _, r := range spec.Ranges() {
+			for p := uint32(r.Lo); p <= uint32(r.Hi); p++ {
+				bitmap.add(uint16(p))
+			}
+		}
 	}
 	ports, err := parseCanonical(*canonical)
 	if err != nil {
@@ -100,6 +127,20 @@ func main() {
 	value := config{
 		Start: uint32(*start), End: uint32(*end), Target: uint32(*target), Canonical: ports,
 		RatePPS: uint32(*ratePPS), RateBurst: uint32(*rateBurst),
+	}
+	if useBitmap {
+		value.UseBitmap = 1
+		bm := coll.Maps["port_bitmap"]
+		for i, word := range bitmap {
+			if word == 0 {
+				continue
+			}
+			k, w := uint32(i), word
+			if err := bm.Update(&k, &w, ebpf.UpdateAny); err != nil {
+				fmt.Fprintf(os.Stderr, "dementia-xdp: update port bitmap: %v\n", err)
+				os.Exit(1)
+			}
+		}
 	}
 	if err := coll.Maps["cfg"].Update(&key, &value, ebpf.UpdateAny); err != nil {
 		fmt.Fprintf(os.Stderr, "dementia-xdp: update cfg: %v\n", err)
@@ -136,7 +177,7 @@ func main() {
 	}
 	defer tcLink.Close()
 
-	fmt.Printf("dementia-xdp: attached xdp+tc to %s, pool %d-%d -> %d (canonical %v, rate %d pps burst %d)\n", *iface, *start, *end, *target, ports, *ratePPS, *rateBurst)
+	fmt.Printf("dementia-xdp: attached xdp+tc to %s, pool %d-%d%s -> %d (canonical %v, rate %d pps burst %d)\n", *iface, *start, *end, map[bool]string{true: " (bitmap " + *portsSpec + ")", false: ""}[useBitmap], *target, ports, *ratePPS, *rateBurst)
 	// Wait for a signal instead of select{}: an empty select makes the Go
 	// runtime declare a deadlock and exit, detaching the programs.
 	sigs := make(chan os.Signal, 1)
