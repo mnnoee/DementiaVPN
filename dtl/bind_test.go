@@ -220,6 +220,9 @@ func hoppedDelivery(t *testing.T) bool {
 	cfg.PortHopping = true
 	cfg.Ports = mustPortSpec(t, fmt.Sprintf("%d", portB))
 	cfg.Hopping = HoppingSchedule{Mode: HoppingOff, Selection: SelectEpochDeterministic}
+	// Use a protocol that is recognized on any port: canonical protocols
+	// (QUIC:443, DNS:53, ...) deliberately ignore the hopping pool.
+	cfg.Disguises = []Disguise{stunDisguise{}}
 	a := NewBind(testSecret(), cfg)
 	openTestBind(t, a)
 
@@ -1202,5 +1205,19 @@ func TestStallRotation(t *testing.T) {
 	// ...but it must not leak into the next epoch.
 	if _, ok := a.currentPortOverride(keys.EpochID + 1); ok {
 		t.Fatal("override leaked into the next epoch")
+	}
+}
+
+// TestQUICUsesCanonicalPort: nDPI 6.1 flags QUIC on a random hopping port as
+// "Known Proto on Non Std Port" (risk score 50). QUIC must leave via 443 even
+// with port hopping enabled.
+func TestQUICUsesCanonicalPort(t *testing.T) {
+	b := NewBind(testSecret(), BindConfig{
+		Disguises:   []Disguise{quicDisguise{}},
+		PortHopping: true,
+	})
+	defer b.Close()
+	if got := b.destinationPort(EpochKeys{}); got != 443 {
+		t.Fatalf("QUIC destination port = %d, want 443", got)
 	}
 }

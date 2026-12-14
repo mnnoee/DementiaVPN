@@ -125,7 +125,10 @@ type quicDisguise struct{}
 
 func (quicDisguise) Name() string                       { return "quic" }
 func (quicDisguise) DefaultPortRange() (uint16, uint16) { return 443, 443 }
-func (quicDisguise) PortMode() PortMode                 { return PortModeAny }
+
+// PortModeCanonical: nDPI and other DPI flag QUIC on a non-443 port
+// ("Known Proto on Non Std Port"), so QUIC always leaves from port 443.
+func (quicDisguise) PortMode() PortMode { return PortModeCanonical }
 func (quicDisguise) HeaderLen(init bool) int {
 	if init {
 		return quicInitHeaderLen
