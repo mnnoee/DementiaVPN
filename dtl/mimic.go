@@ -150,7 +150,7 @@ func dnsTemplate() MimicTemplate {
 		0x01, 0x00, // standard query, recursion desired
 		0x00, 0x01, // QDCOUNT
 		0x00, 0x00, 0x00, 0x00, 0x00, 0x00, // AN/NS/AR counts
-		0x0b,                   // label length 11
+		0x0b,                            // label length 11
 		0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, // label bytes (mutable)
 	}
 	reply := []byte{
