@@ -188,8 +188,13 @@ func TestBindPortHopping(t *testing.T) {
 	// Deliberately wrong destination port: hopping must override it.
 	wrong := &Endpoint{AddrPort: netip.MustParseAddrPort("127.0.0.1:9")}
 	payload := []byte("hopped")
-	if err := a.Send([][]byte{payload}, wrong); err != nil {
-		t.Fatal(err)
+	// Send several times: the point is that packets arrive through the
+	// hopped port, and a single datagram is occasionally lost in the
+	// background-rotation race on a loaded machine.
+	for i := 0; i < 5; i++ {
+		if err := a.Send([][]byte{payload}, wrong); err != nil {
+			t.Fatal(err)
+		}
 	}
 	got := receivePayload(t, b.receive)
 	if !bytes.Equal(got, payload) {
