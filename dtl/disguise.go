@@ -405,13 +405,8 @@ func (d *templateDisguise) UnwrapData(pkt []byte) (int, bool) {
 	return len(d.header), true
 }
 func (d *templateDisguise) BuildProbeReply(probe []byte) []byte {
-	reply := append([]byte(nil), d.probeReply...)
-	if len(reply) == 0 {
+	if len(d.probeReply) == 0 {
 		return nil
 	}
-	// Echo up to 4 identifying bytes from the probe.
-	if len(probe) >= 4 && len(reply) >= 4 {
-		copy(reply[0:4], probe[0:4])
-	}
-	return reply
+	return append([]byte(nil), d.probeReply...)
 }
