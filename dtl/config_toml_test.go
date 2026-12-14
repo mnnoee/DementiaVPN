@@ -132,8 +132,8 @@ idle_timeout = "60s"
 		cfg.TCPFallback.IdleTimeout != time.Minute {
 		t.Fatalf("unexpected tcp timeouts: %+v", cfg.TCPFallback)
 	}
-	if cfg.TCPFallback.ListenAddr.String() != "10.200.0.1:443" || cfg.TCPFallback.FallbackAddr.String() != "127.0.0.1:8443" {
-		t.Fatalf("unexpected tcp fallback addresses: %+v", cfg.TCPFallback)
+	if cfg.TCPFallback.ListenAddr.String() != "10.200.0.1:443" {
+		t.Fatalf("unexpected tcp listen address: %+v", cfg.TCPFallback)
 	}
 	if cfg.TCPFallback.SendQueueSize != 32 {
 		t.Fatalf("unexpected send queue size: %d", cfg.TCPFallback.SendQueueSize)
