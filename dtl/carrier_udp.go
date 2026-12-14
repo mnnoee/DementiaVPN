@@ -60,11 +60,12 @@ type UDPCarrier struct {
 	// grace is how long rotated-out sockets stay readable.
 	grace time.Duration
 
-	mu      sync.Mutex
-	udp     *net.UDPConn
-	hopper  *hopper
-	mark    uint32
-	bufPool sync.Pool
+	mu       sync.Mutex
+	udp      *net.UDPConn
+	hopper   *hopper
+	prepared *net.UDPConn
+	mark     uint32
+	bufPool  sync.Pool
 }
 
 var _ Carrier = (*UDPCarrier)(nil)
@@ -177,6 +178,16 @@ func (c *UDPCarrier) Rotate() error {
 // b/c.mu must be held. The old sockets stay open for h.grace so late replies
 // are not lost (make-before-break).
 func (c *UDPCarrier) rotateLocked(h *hopper) (*net.UDPConn, error) {
+	sock, err := c.openSocketLocked(h)
+	if err != nil {
+		return nil, err
+	}
+	h.current = sock
+	return sock, nil
+}
+
+// openSocketLocked opens a reader-backed socket and retires expired ones.
+func (c *UDPCarrier) openSocketLocked(h *hopper) (*net.UDPConn, error) {
 	sock, err := net.ListenUDP("udp", &net.UDPAddr{Port: 0})
 	if err != nil {
 		return nil, err
@@ -189,11 +200,10 @@ func (c *UDPCarrier) rotateLocked(h *hopper) (*net.UDPConn, error) {
 	}
 	h.generation++
 	h.sockets[sock] = socketState{generation: h.generation, created: time.Now()}
-	h.current = sock
 	c.startReader(sock, h)
 
 	for old, st := range h.sockets {
-		if old == sock {
+		if old == sock || old == c.prepared {
 			continue
 		}
 		if time.Since(st.created) > h.grace {
@@ -205,7 +215,7 @@ func (c *UDPCarrier) rotateLocked(h *hopper) (*net.UDPConn, error) {
 		var oldest *net.UDPConn
 		var oldestAt time.Time
 		for s, st := range h.sockets {
-			if s == sock {
+			if s == sock || s == c.prepared {
 				continue
 			}
 			if oldest == nil || st.created.Before(oldestAt) {
@@ -219,6 +229,38 @@ func (c *UDPCarrier) rotateLocked(h *hopper) (*net.UDPConn, error) {
 		delete(h.sockets, oldest)
 	}
 	return sock, nil
+}
+
+// Prepare pre-warms the next socket without making it current.
+func (c *UDPCarrier) Prepare() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.hopper == nil || c.prepared != nil {
+		return nil
+	}
+	sock, err := c.openSocketLocked(c.hopper)
+	if err != nil {
+		return err
+	}
+	c.prepared = sock
+	return nil
+}
+
+// Activate switches to the pre-warmed socket, or rotates synchronously when
+// nothing was prepared.
+func (c *UDPCarrier) Activate() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.hopper == nil {
+		return nil
+	}
+	if c.prepared != nil {
+		c.hopper.current = c.prepared
+		c.prepared = nil
+		return nil
+	}
+	_, err := c.rotateLocked(c.hopper)
+	return err
 }
 
 func (c *UDPCarrier) Receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {

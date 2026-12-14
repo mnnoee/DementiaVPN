@@ -483,6 +483,59 @@ func TestSocketGraceKeepsOldSocket(t *testing.T) {
 	}
 }
 
+func TestPreparedSocketActivation(t *testing.T) {
+	cfg := testBindConfig()
+	cfg.SourcePortHopping = true
+	a := NewBind(testSecret(), cfg)
+	openTestBind(t, a)
+	uc := udpCarrier(t, a)
+
+	uc.mu.Lock()
+	first := uc.hopper.current
+	uc.mu.Unlock()
+
+	if err := uc.Prepare(); err != nil {
+		t.Fatal(err)
+	}
+	uc.mu.Lock()
+	prepared := uc.prepared
+	current := uc.hopper.current
+	uc.mu.Unlock()
+	if prepared == nil || current != first {
+		t.Fatal("Prepare changed the active socket or prepared nothing")
+	}
+	if err := uc.Activate(); err != nil {
+		t.Fatal(err)
+	}
+	uc.mu.Lock()
+	current = uc.hopper.current
+	remaining := uc.prepared
+	uc.mu.Unlock()
+	if current != prepared || remaining != nil {
+		t.Fatal("Activate did not switch to the prepared socket")
+	}
+}
+
+func TestDisguiseFixedPerSlot(t *testing.T) {
+	b := NewBind(testSecret(), BindConfig{
+		Epoch:     testEpochConfig(),
+		Disguises: []Disguise{quicDisguise{}, stunDisguise{}},
+	})
+	openTestBind(t, b)
+	b.activeDisguise.Store(0)
+	b.beginSlot()
+	before := b.currentDisguise().Name()
+
+	b.switchPersonality() // changes the next slot only
+	if got := b.currentDisguise().Name(); got != before {
+		t.Fatalf("disguise changed mid-slot: %s -> %s", before, got)
+	}
+	b.beginSlot()
+	if got := b.currentDisguise().Name(); got == before {
+		t.Fatal("new slot did not pick up the switched disguise")
+	}
+}
+
 func TestStallRotationCap(t *testing.T) {
 	cfg := testBindConfig()
 	cfg.PortHopping = true

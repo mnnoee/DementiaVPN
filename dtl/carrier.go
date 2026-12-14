@@ -24,6 +24,10 @@ type Carrier interface {
 	// Rotate switches to a fresh local port where the carrier supports it.
 	// It is a no-op for carriers without port rotation.
 	Rotate() error
+	// Prepare pre-warms the next port without switching to it.
+	Prepare() error
+	// Activate switches to the pre-warmed port (or rotates synchronously).
+	Activate() error
 	// BatchSize is the maximum number of datagrams per Receive/Send.
 	BatchSize() int
 }

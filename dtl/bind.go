@@ -67,6 +67,9 @@ type BindConfig struct {
 	// ByteBudget rotates the port pair after this many bytes on one pair.
 	// Zero disables proactive rotation.
 	ByteBudget int
+	// PrewarmRatio opens the next socket at this fraction of the budget.
+	// Default 0.5.
+	PrewarmRatio float64
 	// ByteBudgetMinIntervalMS throttles proactive rotation. Default 50.
 	ByteBudgetMinIntervalMS int
 	// GracePeriod keeps rotated-out sockets readable for late replies.
@@ -95,6 +98,7 @@ type Bind struct {
 	portCounter atomic.Uint64
 
 	activeDisguise   atomic.Uint32
+	slotDisguise     atomic.Uint32
 	lastGoodDisguise atomic.Uint32
 	initPending      atomic.Bool
 
@@ -194,6 +198,9 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 	if cfg.ByteBudgetMinIntervalMS <= 0 {
 		cfg.ByteBudgetMinIntervalMS = 50
 	}
+	if cfg.PrewarmRatio <= 0 || cfg.PrewarmRatio >= 1 {
+		cfg.PrewarmRatio = 0.5
+	}
 	if len(cfg.PaddingFragments) == 0 {
 		for _, d := range disguises {
 			h, err := d.WrapData(rand.Reader, d.HeaderLen(false)+HeaderSize)
@@ -268,6 +275,7 @@ func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	}
 	if n := uint32(len(b.disguises)); n > 0 {
 		b.activeDisguise.Store(uint32(b.cache.currentKeys(b.now()).MimicProfileID) % n)
+		b.beginSlot()
 	}
 	b.initPending.Store(true)
 	b.hasEpoch.Store(false)
@@ -310,12 +318,19 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	keys := b.cache.currentKeys(now)
 
 	if b.noteEpoch(keys.EpochID) {
-		if err := b.carrier.Rotate(); err != nil {
+		if err := b.carrier.Activate(); err != nil {
 			return err
 		}
 		b.markPairRotated()
+		b.beginSlot()
 	}
 	b.maybeRotate(keys)
+	// At half of the byte budget, pre-warm the next socket in the background
+	// of the carrier so the switch costs no socket setup on the hot path.
+	if b.cfg.ByteBudget > 0 && b.cfg.PrewarmRatio > 0 &&
+		b.bytesOnPair.Load() >= uint64(float64(b.cfg.ByteBudget)*b.cfg.PrewarmRatio) {
+		_ = b.carrier.Prepare()
+	}
 	b.maybeBudgetRotate(keys)
 
 	b.lastPeer.Store(e)
@@ -514,9 +529,10 @@ func (b *Bind) rotateAndSwitch(keys EpochKeys) bool {
 	if b.cfg.PortHopping {
 		b.setPortOverride(keys.EpochID, b.randomPort())
 	}
-	_ = b.carrier.Rotate()
+	_ = b.carrier.Activate()
 	b.markPairRotated()
 	b.switchPersonality()
+	b.beginSlot()
 	b.metrics.reset()
 	b.planner.reset(time.Now(), 0)
 	b.rotationsWithoutRx.Add(1)
@@ -553,8 +569,9 @@ func (b *Bind) maybeBudgetRotate(keys EpochKeys) {
 	if b.cfg.PortHopping {
 		b.setPortOverride(keys.EpochID, b.randomPort())
 	}
-	_ = b.carrier.Rotate()
+	_ = b.carrier.Activate()
 	b.markPairRotated()
+	b.beginSlot()
 	b.planner.reset(now, 0)
 }
 
@@ -568,7 +585,14 @@ func (b *Bind) switchPersonality() {
 }
 
 func (b *Bind) currentDisguise() Disguise {
-	return b.disguises[int(b.activeDisguise.Load())%len(b.disguises)]
+	return b.disguises[int(b.slotDisguise.Load())%len(b.disguises)]
+}
+
+// beginSlot fixes the active disguise for the new 5-tuple. Within one slot
+// (socket and port pair) the disguise never changes, so nDPI sees a coherent
+// protocol from the first to the last packet.
+func (b *Bind) beginSlot() {
+	b.slotDisguise.Store(b.activeDisguise.Load())
 }
 
 // seal wraps a WireGuard payload into an outer protocol header, an encrypted
