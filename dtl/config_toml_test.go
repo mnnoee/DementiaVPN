@@ -193,6 +193,12 @@ utls_profiles = ["chrome_120", "firefox_120", "safari_16", "edge_106"]
 utls_spec_file = "spec.json"
 alpn = ["h2", "http/1.1"]
 http_profiles = ["splithttp", "grpc", "poll", "websocket"]
+cookie_session = "_id"
+cookie_auth = "_tk"
+path_stream = "/v1/s"
+path_events = "/v1/e"
+path_upload = "/v1/u"
+path_ws = "/v1/w"
 `
 	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
@@ -214,6 +220,11 @@ http_profiles = ["splithttp", "grpc", "poll", "websocket"]
 	}
 	if tf.UTLSSpecFile != filepath.Join(dir, "spec.json") {
 		t.Fatalf("spec file not resolved: %q", tf.UTLSSpecFile)
+	}
+	if tf.CookieSession != "_id" || tf.CookieAuth != "_tk" ||
+		tf.PathStream != "/v1/s" || tf.PathEvents != "/v1/e" ||
+		tf.PathUpload != "/v1/u" || tf.PathWS != "/v1/w" {
+		t.Fatalf("cookie/path config lost: %+v", tf)
 	}
 	if !streamListenConfigured(tf) {
 		t.Fatal("nginx unix listener not recognized")

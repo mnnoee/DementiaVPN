@@ -15,6 +15,7 @@ import (
 type FileProfile struct {
 	SampleCount           int                `json:"sample_count"`
 	SizeQuantiles         map[string]float64 `json:"size_quantiles"`
+	SizeHistogram         [][2]int           `json:"size_histogram"`
 	IATQuantiles          map[string]float64 `json:"iat_ms_quantiles"`
 	RecommendedWGMTU      int                `json:"recommended_wg_mtu"`
 	ConfabulationPrefixes []string           `json:"confabulation_prefixes_hex"`
@@ -70,6 +71,12 @@ type FileConfig struct {
 		UTLSSpecFile       string   `json:"utls_spec_file"`
 		ALPN               []string `json:"alpn"`
 		HTTPProfiles       []string `json:"http_profiles"`
+		CookieSession      string   `json:"cookie_session"`
+		CookieAuth         string   `json:"cookie_auth"`
+		PathStream         string   `json:"path_stream"`
+		PathEvents         string   `json:"path_events"`
+		PathUpload         string   `json:"path_upload"`
+		PathWS             string   `json:"path_ws"`
 		FailbackIntervalMS int      `json:"failback_interval_ms"`
 		FailbackTimeoutMS  int      `json:"failback_timeout_ms"`
 		IdleTimeoutMS      int      `json:"idle_timeout_ms"`
@@ -175,6 +182,12 @@ func BindConfigFromFile(path string) ([]byte, BindConfig, error) {
 		UTLSSpecFile:     specFile,
 		ALPN:             alpn,
 		HTTPProfiles:     append([]string(nil), tf.HTTPProfiles...),
+		CookieSession:    strings.TrimSpace(tf.CookieSession),
+		CookieAuth:       strings.TrimSpace(tf.CookieAuth),
+		PathStream:       strings.TrimSpace(tf.PathStream),
+		PathEvents:       strings.TrimSpace(tf.PathEvents),
+		PathUpload:       strings.TrimSpace(tf.PathUpload),
+		PathWS:           strings.TrimSpace(tf.PathWS),
 		FailbackInterval: time.Duration(tf.FailbackIntervalMS) * time.Millisecond,
 		FailbackTimeout:  time.Duration(tf.FailbackTimeoutMS) * time.Millisecond,
 		IdleTimeout:      time.Duration(tf.IdleTimeoutMS) * time.Millisecond,
@@ -239,12 +252,12 @@ func applyProfiles(cfg *BindConfig, profiles map[string]FileProfile, active stri
 		name = names[0]
 		entry = profiles[name]
 	}
-	cfg.Profile = trafficProfileFrom(name, entry.SizeQuantiles, entry.IATQuantiles)
+	cfg.Profile = trafficProfileFrom(name, entry.SizeQuantiles, entry.IATQuantiles, entry.SizeHistogram)
 	// In stealth mode keep every profile so the size and pacing envelope can follow volume.
 	cfg.VolumeProfiles = nil
 	if !cfg.VolumeProfile.Unlimited() {
 		for _, n := range names {
-			cfg.VolumeProfiles = append(cfg.VolumeProfiles, trafficProfileFrom(n, profiles[n].SizeQuantiles, profiles[n].IATQuantiles))
+			cfg.VolumeProfiles = append(cfg.VolumeProfiles, trafficProfileFrom(n, profiles[n].SizeQuantiles, profiles[n].IATQuantiles, profiles[n].SizeHistogram))
 		}
 		sortProfilesBySize(cfg.VolumeProfiles)
 	}
@@ -266,7 +279,7 @@ func applyProfiles(cfg *BindConfig, profiles map[string]FileProfile, active stri
 
 // trafficProfileFrom converts quantile maps from the profile database into
 // the padding and pacing profile used by the bind.
-func trafficProfileFrom(name string, sizeQuantiles, iatQuantiles map[string]float64) *TrafficProfile {
+func trafficProfileFrom(name string, sizeQuantiles, iatQuantiles map[string]float64, sizeHistogram [][2]int) *TrafficProfile {
 	values := make([]int, 0, len(sizeQuantiles))
 	for _, v := range sizeQuantiles {
 		if v <= 0 {
@@ -291,11 +304,23 @@ func trafficProfileFrom(name string, sizeQuantiles, iatQuantiles map[string]floa
 		}
 	}
 	sort.Float64s(iats)
+	hist := make([][2]int, 0, len(sizeHistogram))
+	for _, bin := range sizeHistogram {
+		if bin[0] <= 0 || bin[1] <= 0 {
+			continue
+		}
+		size := bin[0]
+		if size > MaxUDPPayload {
+			size = MaxUDPPayload
+		}
+		hist = append(hist, [2]int{size, bin[1]})
+	}
 	return &TrafficProfile{
 		Name:           name,
 		SizeQuantiles:  uniq,
 		IATQuantilesMS: iats,
 		MaxPacketSize:  MaxUDPPayload,
+		SizeHistogram:  hist,
 	}
 }
 

@@ -134,6 +134,14 @@ func (s *volumeShaper) Delay(prof *TrafficProfile, now time.Time) time.Duration 
 	if s == nil || prof == nil || len(prof.IATQuantilesMS) == 0 {
 		return 0
 	}
+	// Profiles generated from empirical benign captures contain inter-flow
+	// user gaps (tens of ms) in their IAT quantiles; per-packet sleeps from
+	// those values collapse an active WireGuard data/ACK burst. The
+	// histogram-derived profiles are paced by the burst+pause envelope
+	// (Cycle 2), not by a fixed per-packet sleep.
+	if len(prof.SizeHistogram) > 0 {
+		return 0
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
@@ -156,6 +164,13 @@ func (s *volumeShaper) Delay(prof *TrafficProfile, now time.Time) time.Duration 
 	iat := time.Duration(baseMS * s.envelopeScale * jitter * float64(time.Millisecond))
 	if iat < 0 {
 		iat = 0
+	}
+	// Empirical benign profiles include sparse user/flow gaps (e.g. STUN
+	// request spacing ~50 ms); applying those as per-packet delay would
+	// throttle an active WireGuard burst into a death spiral. Cap empirical
+	// per-packet pacing at 5 ms and let the transport carry bursts.
+	if len(prof.SizeHistogram) > 0 && iat > 5*time.Millisecond {
+		iat = 5 * time.Millisecond
 	}
 	if iat > shaperMaxWait {
 		iat = shaperMaxWait

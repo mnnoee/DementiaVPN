@@ -28,6 +28,7 @@ PORT_HINTS = [
     (514, 514, "syslog"),
     (1812, 1812, "radius"),
     (3478, 3478, "stun"),
+    (5004, 5004, "rtp"),
     (5060, 5060, "sip"),
     (5683, 5683, "coap"),
     (6081, 6081, "geneve"),
@@ -41,17 +42,19 @@ PORT_HINTS = [
 
 
 def classify(src_port, dst_port, payload):
-    """Guess the protocol family from payload magic first, then ports."""
+    """Guess the protocol family from payload magic and well-known ports."""
     if len(payload) >= 20 and payload[4:8] == b"\x21\x12\xa4\x42":
         return "stun"
+    # Prefer well-known port mapping before broad short-header magic guesses:
+    # random QUIC short-header first bytes overlap the CoAP heuristic.
+    for lo, hi, name in PORT_HINTS:
+        for port in (dst_port, src_port):
+            if lo <= port <= hi:
+                return name
     if len(payload) >= 5 and payload[1:5] == b"\x00\x00\x00\x01" and payload[0] & 0x80:
         return "quic"
     if len(payload) >= 3 and payload[0] in (0x40, 0x44, 0x48):
         return "coap"
-    for port in (dst_port, src_port):
-        for lo, hi, name in PORT_HINTS:
-            if lo <= port <= hi:
-                return name
     return "unknown"
 
 
@@ -158,9 +161,16 @@ def build_profile_from_pcaps(pcap_dir):
         size_q = compute_quantiles(data["lengths"])
         p90 = size_q.get("p90", 0)
         safe_mtu = max(1240, min(1280, int(p90) - 48)) if p90 > 1250 else 1280
+        hist_counts = {}
+        for length in data["lengths"]:
+            if length > 0:
+                capped = min(length, 1472)
+                hist_counts[capped] = hist_counts.get(capped, 0) + 1
+        histogram = [[size, count] for size, count in sorted(hist_counts.items())]
         profiles[proto] = {
             "sample_count": len(data["lengths"]),
             "size_quantiles": size_q,
+            "size_histogram": histogram,
             "iat_ms_quantiles": compute_quantiles(data["iats_ms"]),
             "recommended_wg_mtu": safe_mtu,
             "confabulation_prefixes_hex": data["prefixes"],

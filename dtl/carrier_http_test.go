@@ -432,3 +432,59 @@ func TestPQHybridClientHelloLength(t *testing.T) {
 		t.Logf("PQ hybrid TLS record = %d bytes", n)
 	}
 }
+
+func TestHTTPCarrierDefaultNeutralCookies(t *testing.T) {
+	c := NewHTTPCarrier(HTTPCarrierConfig{Role: "server", Engine: newTCPEngine()})
+	if c.cfg.CookieSession != "_sid" || c.cfg.CookieAuth != "_st" {
+		t.Fatalf("unexpected default cookies: %q %q", c.cfg.CookieSession, c.cfg.CookieAuth)
+	}
+}
+
+func TestHTTPCarrierCustomCookiesAndPathsRoundTrip(t *testing.T) {
+	engine := newTCPEngine()
+	sock := filepath.Join(t.TempDir(), "dementia-http.sock")
+	srv := NewHTTPCarrier(HTTPCarrierConfig{
+		Role: "server", SelfSNI: "vpn.test.lab", ListenUnix: sock, Engine: engine,
+		Profiles:      []string{"splithttp"},
+		CookieSession: "_id", CookieAuth: "_tk",
+		PathStream: "/p/s", PathEvents: "/p/e", PathUpload: "/p/u", PathWS: "/p/w",
+	})
+	if _, err := srv.Open(0); err != nil {
+		t.Fatal(err)
+	}
+	front, stopFront := newTestHTTPFront(t, sock)
+	cli := NewHTTPCarrier(HTTPCarrierConfig{
+		Role: "client", SelfSNI: "vpn.test.lab", DialAddr: front, Engine: engine,
+		Profiles:      []string{"splithttp"},
+		UTLSProfiles:  []string{"chrome_120"},
+		CookieSession: "_id", CookieAuth: "_tk",
+		PathStream: "/p/s", PathEvents: "/p/e", PathUpload: "/p/u", PathWS: "/p/w",
+	})
+	if _, err := cli.Open(0); err != nil {
+		stopFront()
+		_ = srv.Close()
+		t.Fatal(err)
+	}
+	defer func() { _ = cli.Close(); stopFront(); _ = srv.Close() }()
+	logical := netip.MustParseAddrPort("203.0.113.10:443")
+	if err := cli.SendTo([]byte("custom-path-hello"), logical); err != nil {
+		t.Fatal(err)
+	}
+	got, _ := recvHTTP(t, srv, 8*time.Second)
+	if string(got) != "custom-path-hello" {
+		t.Fatalf("server got %q", got)
+	}
+	// Unauthenticated requests to old default path are still 404.
+	hc := &http.Client{Transport: &http.Transport{
+		TLSClientConfig: &tls.Config{InsecureSkipVerify: true}, ForceAttemptHTTP2: true,
+	}}
+	resp, err := hc.Get("https://" + front.String() + "/api/v1/stream")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.Copy(io.Discard, resp.Body)
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("old path status = %d, want 404", resp.StatusCode)
+	}
+}

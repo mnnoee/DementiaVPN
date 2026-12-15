@@ -53,6 +53,13 @@ type TCPFallbackConfig struct {
 	ALPN         []string
 	// HTTPProfiles is the Nginx-first polymorphic HTTP profile pool.
 	HTTPProfiles []string
+	// Neutral configurable HTTP cookie names and request paths (Nginx-first).
+	CookieSession string
+	CookieAuth    string
+	PathStream    string
+	PathEvents    string
+	PathUpload    string
+	PathWS        string
 	// FailbackInterval and FailbackTimeout govern the soft UDP probe that
 	// runs while the client is on the TCP carrier.
 	FailbackInterval time.Duration
@@ -95,16 +102,17 @@ type TCPCarrierConfig struct {
 const (
 	// defaultTCPIdleTimeout reaps client sessions that went silent for good.
 	defaultTCPIdleTimeout = 3 * time.Minute
-	// tcpFlushDelay is how long a small batch waits for more frames so one
-	// TLS record does not map 1:1 to one WireGuard packet.
+	// tcpFlushDelay is the baseline wait before flushing a small batch so
+	// one TLS record does not map 1:1 to one WireGuard packet.
 	tcpFlushDelay = 2 * time.Millisecond
-	// tcpCoalesceTarget flushes at the TLS plaintext record limit.
+	// tcpCoalesceTarget is the baseline TLS record coalescing limit.
 	tcpCoalesceTarget = 16 * 1024
-	// tcpMinRecord is the floor for a record: tiny handshake/keepalive
-	// frames are padded up to a realistic TLS size.
-	tcpMinRecord = 512
-	// tcpRecordJitter randomizes the padded size in [min, min+jitter).
-	tcpRecordJitter = 256
+	// tcpMinRecord is the minimum record floor. Zero disables artificial
+	// padding so small control frames keep their natural sizes (matching
+	// real HTTPS/HTTP2 short TCP segments in the ML length histogram).
+	tcpMinRecord = 0
+	// tcpRecordJitter is kept for compatibility with older sequencing.
+	tcpRecordJitter = 0
 	// tcpFramePadding marks a padding frame: length | 0x8000, then padding.
 	tcpFramePadding = 0x8000
 	// tcpPriorityMaxBytes is the maximum DTL frame size routed to the
@@ -705,6 +713,18 @@ func newPeerRNG() *mrand.Rand {
 	return mrand.New(mrand.NewSource(int64(binary.BigEndian.Uint64(seed[:]))))
 }
 
+// flushDelay returns a randomized small-batch flush delay (1-6 ms) so record
+// boundaries do not form a fixed periodic signature.
+func (p *tcpPeer) flushDelay() time.Duration {
+	return time.Duration(1+p.rng.Intn(6)) * time.Millisecond
+}
+
+// coalesceTarget returns a randomized plaintext coalescing target (2-14 KiB)
+// per flush epoch, matching the variable HTTP/2 DATA burst sizes of real TLS.
+func (p *tcpPeer) coalesceTarget() int {
+	return 2048 + p.rng.Intn(12*1024)
+}
+
 func (c *TCPCarrier) startPeer(p *tcpPeer) {
 	idle := c.cfg.IdleTimeout
 	if idle <= 0 {
@@ -714,6 +734,7 @@ func (c *TCPCarrier) startPeer(p *tcpPeer) {
 		var pending []byte
 		var timer *time.Timer
 		var timerC <-chan time.Time
+		coalesceTarget := p.coalesceTarget()
 		defer func() {
 			if timer != nil {
 				timer.Stop()
@@ -723,7 +744,7 @@ func (c *TCPCarrier) startPeer(p *tcpPeer) {
 			if len(pending) == 0 {
 				return nil
 			}
-			if len(pending) < tcpMinRecord {
+			if tcpMinRecord > 0 && len(pending) < tcpMinRecord {
 				target := tcpMinRecord + p.rng.Intn(tcpRecordJitter)
 				pending = appendPaddingFrame(pending, target-len(pending))
 			}
@@ -761,11 +782,12 @@ func (c *TCPCarrier) startPeer(p *tcpPeer) {
 				continue
 			}
 			pending = appendDTLFrame(pending, pkt)
-			if len(pending) >= tcpCoalesceTarget {
+			if len(pending) >= coalesceTarget {
 				if err := flush(); err != nil {
 					p.close()
 					return
 				}
+				coalesceTarget = p.coalesceTarget()
 				if timer != nil {
 					timer.Stop()
 					timerC = nil
@@ -774,9 +796,9 @@ func (c *TCPCarrier) startPeer(p *tcpPeer) {
 			}
 			if timerC == nil {
 				if timer == nil {
-					timer = time.NewTimer(tcpFlushDelay)
+					timer = time.NewTimer(p.flushDelay())
 				} else {
-					timer.Reset(tcpFlushDelay)
+					timer.Reset(p.flushDelay())
 				}
 				timerC = timer.C
 			}

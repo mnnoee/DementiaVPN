@@ -16,6 +16,10 @@ type TrafficProfile struct {
 	SizeQuantiles  []int
 	IATQuantilesMS []float64
 	MaxPacketSize  int
+	// SizeHistogram is an optional empirical size histogram ([size, count]
+	// pairs) extracted from real benign UDP traffic. When present, padding
+	// samples target sizes directly from it instead of a coarse quantile list.
+	SizeHistogram [][2]int
 }
 
 // DefaultTrafficProfile approximates a voice call: small packets dominate,
@@ -44,6 +48,55 @@ func (p *TrafficProfile) PaddedSize(rng *rand.Rand, current int) int {
 		return current
 	}
 	target := p.SizeQuantiles[rng.Intn(len(p.SizeQuantiles))]
+	if target > limit {
+		target = limit
+	}
+	if target < current {
+		return current
+	}
+	return target
+}
+
+// SamplePaddedSize returns a target size >= current drawn from the profile's
+// empirical benign size histogram when available, falling back to PaddedSize.
+// Sampling an exact real histogram avoids a deterministic high floor and gives
+// rare small packets (ACK/STUN/RTP) the same probability they have in benign
+// traffic.
+func (p *TrafficProfile) SamplePaddedSize(rng *rand.Rand, current int) int {
+	if p == nil {
+		return current
+	}
+	limit := MaxUDPPayload
+	if p.MaxPacketSize > 0 && p.MaxPacketSize < limit {
+		limit = p.MaxPacketSize
+	}
+	if current >= limit {
+		return current
+	}
+	if len(p.SizeHistogram) == 0 {
+		return p.PaddedSize(rng, current)
+	}
+	total := 0
+	for _, bin := range p.SizeHistogram {
+		if bin[0] > 0 && bin[1] > 0 {
+			total += bin[1]
+		}
+	}
+	if total <= 0 {
+		return p.PaddedSize(rng, current)
+	}
+	pick := rng.Intn(total)
+	target := current
+	for _, bin := range p.SizeHistogram {
+		if bin[0] <= 0 || bin[1] <= 0 {
+			continue
+		}
+		pick -= bin[1]
+		if pick < 0 {
+			target = bin[0]
+			break
+		}
+	}
 	if target > limit {
 		target = limit
 	}

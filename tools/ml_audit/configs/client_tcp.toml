@@ -1,0 +1,57 @@
+[master]
+secret_hex = "87b101d4080f332d5303ada2a9b8d81a811e353947e782254ac9e4a4a1dd261e"
+
+[dtl]
+protocol_pool = "strict"
+probe_defense = false
+decoy_burst = 2
+source_port_hopping = true
+stall_timeout_ms = 100
+stall_bytes = 1024
+
+[dtl.epoch]
+min_duration_sec = 1
+max_duration_sec = 1
+
+[dtl.hopping]
+enabled = true
+base_port = 20000
+port_span = 30000
+mode = "hybrid"
+adaptive = true
+bytes_min = 262144
+bytes_max = 2097152
+interval_min = "15s"
+interval_max = "60s"
+quota_bytes_min = 8192
+quota_bytes_max = 11264
+quota_trigger_min = 12288
+quota_trigger_max = 32768
+quota_recover_after = 4
+
+[dtl.volume_profile]
+mode = "stealth"
+
+[dtl.padding]
+profiles_file = "/root/profiles.db.json"
+
+[dtl.tcp_fallback]
+enabled = true
+force = true
+mode = "nginx"
+self_sni = "dementia.home.arpa"
+remote_addr = "10.30.2.10:443"
+send_queue_size = 64
+# Stock browser profiles supported: chrome_120, firefox_120, safari_16, edge_106.
+# pq_hybrid negotiates X25519MLKEM768 with modern Nginx (avoids nDPI Non-PQC info flag).
+utls_profiles = ["pq_hybrid"]
+alpn = ["h2", "http/1.1"]
+http_profiles = ["splithttp", "grpc", "poll", "websocket"]
+failback_interval = "1s"
+failback_timeout = "500ms"
+
+[dtl.multi_ip]
+enabled = true
+role = "client"
+udp_in = ["10.30.2.10", "10.30.2.11", "10.30.2.12", "10.30.2.13"]
+tcp_in = ["10.30.2.10", "10.30.2.11", "10.30.2.12", "10.30.2.13"]

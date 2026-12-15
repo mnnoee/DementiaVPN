@@ -86,6 +86,12 @@ type TomlConfig struct {
 			UTLSSpecFile     string   `toml:"utls_spec_file"`
 			ALPN             []string `toml:"alpn"`
 			HTTPProfiles     []string `toml:"http_profiles"`
+			CookieSession    string   `toml:"cookie_session"`
+			CookieAuth       string   `toml:"cookie_auth"`
+			PathStream       string   `toml:"path_stream"`
+			PathEvents       string   `toml:"path_events"`
+			PathUpload       string   `toml:"path_upload"`
+			PathWS           string   `toml:"path_ws"`
 			FailbackInterval string   `toml:"failback_interval"`
 			FailbackTimeout  string   `toml:"failback_timeout"`
 			IdleTimeout      string   `toml:"idle_timeout"`
@@ -307,6 +313,12 @@ func BindConfigFromTOML(path string) ([]byte, BindConfig, error) {
 		UTLSSpecFile:  specFile,
 		ALPN:          alpn,
 		HTTPProfiles:  append([]string(nil), tf.HTTPProfiles...),
+		CookieSession: strings.TrimSpace(tf.CookieSession),
+		CookieAuth:    strings.TrimSpace(tf.CookieAuth),
+		PathStream:    strings.TrimSpace(tf.PathStream),
+		PathEvents:    strings.TrimSpace(tf.PathEvents),
+		PathUpload:    strings.TrimSpace(tf.PathUpload),
+		PathWS:        strings.TrimSpace(tf.PathWS),
 	}
 	if mode == "nginx" && tf.Enabled && tf.SelfSNI == "" {
 		return nil, BindConfig{}, fmt.Errorf("dtl: tcp_fallback.self_sni required in nginx mode")

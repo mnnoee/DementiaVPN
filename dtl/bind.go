@@ -859,6 +859,18 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 
 	for _, buf := range bufs {
 		b.sentSinceMark.Add(uint64(len(buf)))
+		// The session init packet must be the first datagram of a fresh
+		// 5-tuple so its low-popcount padding (GFW Ex1) covers the flow's
+		// first payload; compact decoy burst packets follow it.
+		if b.initPending.Swap(false) {
+			initPkt, err := b.seal(keys, b.seq.Add(1)-1, FlagDecoy, nil, true)
+			if err != nil {
+				return err
+			}
+			if err := enqueue(initPkt); err != nil {
+				return err
+			}
+		}
 		if b.cfg.DecoyBurst > 0 && isHandshakeInitiation(buf) && b.claimHandshakeBurst() {
 			for i := 0; i < b.cfg.DecoyBurst; i++ {
 				decoy, err := b.seal(keys, b.seq.Add(1)-1, FlagDecoy, nil, false)
@@ -870,22 +882,17 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 				}
 			}
 		}
-		if b.initPending.Swap(false) {
-			initPkt, err := b.seal(keys, b.seq.Add(1)-1, FlagDecoy, nil, true)
-			if err != nil {
-				return err
-			}
-			if err := enqueue(initPkt); err != nil {
-				return err
-			}
-		}
 		seq := b.seq.Add(1) - 1
 		pkt, err := b.seal(keys, seq, FlagData, buf, false)
 		if err != nil {
 			return err
 		}
-		if b.shaper != nil {
-			if delay := b.shaper.Delay(b.activeTrafficProfile(), time.Now()); delay > 0 {
+		if b.shaper != nil && len(buf) < 512 {
+			// Soft envelope pacing applies to small interactive packets only;
+			// bulk data packets follow the congestion window burst (sleeping
+			// per 1.3 KB packet caps throughput and creates an artificial
+			// timer-resolution IAT signature).
+			if delay := b.shaper.Delay(b.activeTrafficProfileFor(len(buf)), time.Now()); delay > 0 {
 				// Preserve soft pacing: send the already-sealed batch first,
 				// then sleep before enqueueing this packet.
 				if err := flush(); err != nil {
@@ -898,6 +905,19 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 			return err
 		}
 		b.bytesOnPair.Add(uint64(len(pkt)))
+		if b.shaper != nil && !b.usingTCP() && len(buf) >= 512 && seq%23 == 0 {
+			// Rare compact decoy inside an active flow (both directions),
+			// mirroring real ACK/control packets and keeping pkt_len_min /
+			// bwd_pkt_len_min in the benign STUN/ACK range.
+			dseq := b.seq.Add(1) - 1
+			decoy, err := b.seal(keys, dseq, FlagDecoy, nil, false)
+			if err != nil {
+				return err
+			}
+			if err := enqueue(decoy); err != nil {
+				return err
+			}
+		}
 		if !b.usingTCP() {
 			b.maybePrewarm()
 			if b.planner.dueBytes(int(b.bytesOnPair.Load())) {
@@ -1276,6 +1296,20 @@ func (b *Bind) activeTrafficProfile() *TrafficProfile {
 	return b.cfg.Profile
 }
 
+// activeTrafficProfileFor picks a profile using both packet size and rate:
+// large data packets always use the bulk profile (so a low initial EWMA rate
+// cannot select a sparse voice/STUN pacing profile and throttle a transfer),
+// while small interactive packets follow the rate-based selection.
+func (b *Bind) activeTrafficProfileFor(size int) *TrafficProfile {
+	if len(b.volumeProfiles) > 0 {
+		if size >= 512 {
+			return b.volumeProfiles[len(b.volumeProfiles)-1]
+		}
+		return profileForRate(b.volumeProfiles, b.rate.snapshot(), b.cfg.Profile)
+	}
+	return b.cfg.Profile
+}
+
 // seal wraps a WireGuard payload into an outer protocol header, an encrypted
 // DTL header, the payload itself and confabulation padding.
 func (b *Bind) seal(keys EpochKeys, seq uint64, flags uint8, payload []byte, init bool) ([]byte, error) {
@@ -1287,65 +1321,127 @@ func (b *Bind) seal(keys EpochKeys, seq uint64, flags uint8, payload []byte, ini
 	}
 	target := base
 	rng := packetRNG(keys, seq)
-	if init {
+	compactDecoy := flags == FlagDecoy && !init
+	if compactDecoy {
+		// Compact ACK/STUN-sized cover/decoy packet: 42..67 B outer UDP
+		// payload (70..95 B on the wire with IPv4+UDP headers). Never inflate
+		// it to a profile bulk size.
+		const compactMin, compactMax = 42, 67
+		if base <= compactMax {
+			lo := compactMin
+			if base > lo {
+				lo = base
+			}
+			target = lo + rng.Intn(compactMax-lo+1)
+		}
+	} else if init {
+		// Session init packets keep their protocol-defined minimum size; no
+		// bulk-profile inflation (GFW Ex1 low-popcount padding is added in
+		// the build loop below).
 		if m := d.MinSessionInitSize(); target < m {
 			target = m
 		}
-	}
-	prof := b.activeTrafficProfile()
-	if prof != nil {
-		if p := prof.PaddedSize(rng, base); p > target {
-			target = p
+		if target > b.cfg.MaxPacketSize {
+			target = b.cfg.MaxPacketSize
 		}
-	}
-	if target > b.cfg.MaxPacketSize {
-		target = b.cfg.MaxPacketSize
-	}
-	if al, ok := d.(sizeAligner); ok {
-		if aligned := al.AlignSize(target); aligned <= b.cfg.MaxPacketSize {
-			target = aligned
+		if al, ok := d.(sizeAligner); ok {
+			if aligned := al.AlignSize(target); aligned <= b.cfg.MaxPacketSize {
+				target = aligned
+			}
 		}
-	}
-	if init {
 		if capper, ok := d.(sessionInitCapper); ok {
 			if max := capper.MaxSessionInitSize(); max > 0 && target > max {
 				target = max
 			}
 		}
-	}
-
-	var outer []byte
-	var err error
-	if init {
-		outer, err = d.BuildSessionInit(rand.Reader, target)
 	} else {
-		outer, err = d.WrapData(rand.Reader, target)
+		prof := b.activeTrafficProfileFor(base)
+		if prof != nil {
+			if base < 512 {
+				// Small control/ACK/RTP/STUN packets keep their natural size;
+				// inflating them to a bulk histogram mode creates an obvious
+				// ML length/mean artifact. Add only tiny jitter occasionally.
+				if rng.Float64() < 0.10 {
+					target = base + rng.Intn(16)
+				}
+			} else {
+				sampleProf := prof
+				// Occasionally mix a small-profile sample into active flows.
+				if len(b.volumeProfiles) > 0 && rng.Float64() < 0.08 {
+					sampleProf = b.volumeProfiles[0]
+				}
+				if p := sampleProf.SamplePaddedSize(rng, base); p > target {
+					target = p
+				}
+			}
+		}
+		if target > b.cfg.MaxPacketSize {
+			target = b.cfg.MaxPacketSize
+		}
+		if al, ok := d.(sizeAligner); ok {
+			if aligned := al.AlignSize(target); aligned <= b.cfg.MaxPacketSize {
+				target = aligned
+			}
+		}
 	}
-	if err != nil {
-		return nil, err
+	maxTarget := b.cfg.MaxPacketSize
+	if capper, ok := d.(sessionInitCapper); ok && init {
+		if max := capper.MaxSessionInitSize(); max > 0 && max < maxTarget {
+			maxTarget = max
+		}
 	}
-	if len(outer) > headerLen {
-		return nil, fmt.Errorf("dtl: disguise %s returned header %d, longer than %d", d.Name(), len(outer), headerLen)
+	for attempt := 0; attempt < 5; attempt++ {
+		var outer []byte
+		var err error
+		if init {
+			outer, err = d.BuildSessionInit(rand.Reader, target)
+		} else {
+			outer, err = d.WrapData(rand.Reader, target)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if len(outer) > headerLen {
+			return nil, fmt.Errorf("dtl: disguise %s returned header %d, longer than %d", d.Name(), len(outer), headerLen)
+		}
+		hdr := SealHeader(&keys.HeaderKey, outer, HeaderFields{
+			EpochOffset:    0,
+			Flags:          flags,
+			RealPayloadLen: uint16(len(payload)),
+			NonceSeq:       seq,
+		})
+		pkt := make([]byte, target)
+		copy(pkt, outer)
+		copy(pkt[len(outer):], hdr[:])
+		copy(pkt[len(outer)+HeaderSize:], payload)
+		if init {
+			FillLowPopcountPadding(pkt[base:], rng)
+			ClampPopcountForExemption(pkt, base)
+			totalBits := 0
+			for _, by := range pkt {
+				totalBits += bitsSet8(by)
+			}
+			if totalBits*10 > 34*len(pkt) {
+				// Need more low-popcount padding to guarantee GFW Ex1.
+				deficitBits := totalBits*10 - 34*len(pkt)
+				extra := deficitBits/6 + 8
+				next := len(pkt) + extra
+				if next > maxTarget {
+					next = maxTarget
+				}
+				if next <= len(pkt) {
+					return nil, fmt.Errorf("dtl: disguise %s init packet cannot reach Ex1 popcount", d.Name())
+				}
+				target = next
+				continue
+			}
+		} else {
+			FillPadding(pkt[base:], b.cfg.PaddingFragments, rng)
+		}
+		b.rate.note(target, time.Now())
+		return pkt, nil
 	}
-	hdr := SealHeader(&keys.HeaderKey, outer, HeaderFields{
-		EpochOffset:    0,
-		Flags:          flags,
-		RealPayloadLen: uint16(len(payload)),
-		NonceSeq:       seq,
-	})
-
-	pkt := make([]byte, target)
-	copy(pkt, outer)
-	copy(pkt[len(outer):], hdr[:])
-	copy(pkt[len(outer)+HeaderSize:], payload)
-	if init {
-		FillLowPopcountPadding(pkt[base:], rng)
-		ClampPopcountForExemption(pkt, base)
-	} else {
-		FillPadding(pkt[base:], b.cfg.PaddingFragments, rng)
-	}
-	b.rate.note(target, time.Now())
-	return pkt, nil
+	return nil, fmt.Errorf("dtl: disguise %s init packet popcount loop exhausted", d.Name())
 }
 
 // openPacket tries the three epochs of the receive window and, for each, all

@@ -79,3 +79,73 @@ func TestInitPacketGFWPopcountExemption(t *testing.T) {
 		}
 	}
 }
+
+func TestSamplePaddedSizeHistogram(t *testing.T) {
+	p := &TrafficProfile{
+		SizeHistogram: [][2]int{{48, 1}, {1200, 1}},
+		MaxPacketSize: MaxUDPPayload,
+	}
+	rng := rand.New(rand.NewSource(5))
+	small, large := 0, 0
+	for i := 0; i < 1000; i++ {
+		target := p.SamplePaddedSize(rng, 40)
+		if target != 48 && target != 1200 {
+			t.Fatalf("unexpected sampled target %d", target)
+		}
+		if target == 48 {
+			small++
+		} else {
+			large++
+		}
+	}
+	if small < 400 || large < 400 {
+		t.Fatalf("histogram not sampled proportionally: small=%d large=%d", small, large)
+	}
+	if got := p.SamplePaddedSize(rng, 1400); got != 1400 {
+		t.Fatalf("sampling shrank packet: %d", got)
+	}
+}
+
+func TestCompactDecoyPackets(t *testing.T) {
+	cfg := testBindConfig()
+	cfg.Profile = &TrafficProfile{
+		Name:          "bulk",
+		SizeQuantiles: []int{1200, 1448},
+		SizeHistogram: [][2]int{{128, 1}, {1200, 8}, {1448, 11}},
+		MaxPacketSize: MaxUDPPayload,
+	}
+	cfg.Disguises = []Disguise{quicDisguise{}, stunDisguise{}, dtlsDisguise{}, dnsDisguise{}, ntpDisguise()}
+	b := NewBind(testSecret(), cfg)
+	keys := b.cache.currentKeys(b.now())
+	for idx := range cfg.Disguises {
+		b.activeDisguise.Store(uint32(idx))
+		b.slotDisguise.Store(uint32(idx))
+		for n := 0; n < 50; n++ {
+			pkt, err := b.seal(keys, uint64(n+1), FlagDecoy, nil, false)
+			if err != nil {
+				t.Fatalf("disguise %d: seal decoy: %v", idx, err)
+			}
+			if len(pkt) < 42 || len(pkt) > 67 {
+				t.Fatalf("disguise %d: compact decoy outer len %d outside 42..67", idx, len(pkt))
+			}
+		}
+	}
+}
+
+func TestHistogramProfileFromFile(t *testing.T) {
+	cfg := &BindConfig{}
+	profiles := map[string]FileProfile{
+		"quic": {
+			SizeQuantiles: map[string]float64{"p10": 64, "p50": 1200},
+			SizeHistogram: [][2]int{{48, 2}, {1200, 8}, {2000, 1}},
+		},
+	}
+	applyProfiles(cfg, profiles, "quic", false)
+	if cfg.Profile == nil || len(cfg.Profile.SizeHistogram) == 0 {
+		t.Fatalf("histogram not loaded: %+v", cfg.Profile)
+	}
+	last := cfg.Profile.SizeHistogram[len(cfg.Profile.SizeHistogram)-1]
+	if last[0] != MaxUDPPayload {
+		t.Fatalf("histogram size not capped: %v", last)
+	}
+}

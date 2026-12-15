@@ -38,8 +38,8 @@ const (
 	defaultHTTPPathUpload = "/upload"
 	defaultHTTPPathWS     = "/ws"
 
-	httpAuthCookie    = "dtl_auth"
-	httpSessionCookie = "dtl_sid"
+	httpAuthCookie    = "_st"
+	httpSessionCookie = "_sid"
 	httpTokenPrefix   = "dementia-http-v1"
 	httpPollWait      = 500 * time.Millisecond
 	httpStreamWait    = 15 * time.Second
@@ -78,6 +78,8 @@ type HTTPCarrierConfig struct {
 	ALPN []string
 	// Path overrides (primarily tests).
 	PathStream, PathEvents, PathUpload, PathWS string
+	// Neutral configurable cookie names (defaults "_sid" / "_st").
+	CookieSession, CookieAuth string
 }
 
 type httpSession struct {
@@ -170,6 +172,12 @@ func NewHTTPCarrier(cfg HTTPCarrierConfig) *HTTPCarrier {
 	}
 	if cfg.PathWS == "" {
 		cfg.PathWS = defaultHTTPPathWS
+	}
+	if cfg.CookieSession == "" {
+		cfg.CookieSession = httpSessionCookie
+	}
+	if cfg.CookieAuth == "" {
+		cfg.CookieAuth = httpAuthCookie
 	}
 	if len(cfg.Profiles) == 0 {
 		cfg.Profiles = append([]string(nil), defaultHTTPProfiles...)
@@ -495,8 +503,8 @@ func (c *HTTPCarrier) validateToken(sid, method, path, token string) bool {
 }
 
 func (c *HTTPCarrier) authenticate(r *http.Request) (string, bool) {
-	sidC, err1 := r.Cookie(httpSessionCookie)
-	authC, err2 := r.Cookie(httpAuthCookie)
+	sidC, err1 := r.Cookie(c.cfg.CookieSession)
+	authC, err2 := r.Cookie(c.cfg.CookieAuth)
 	if err1 != nil || err2 != nil {
 		return "", false
 	}
@@ -1241,7 +1249,7 @@ func (c *HTTPCarrier) cookieHeader(p *httpClientPeer, method, path string) (stri
 	if err != nil {
 		return "", err
 	}
-	return httpSessionCookie + "=" + p.sessionID + "; " + httpAuthCookie + "=" + tok, nil
+	return c.cfg.CookieSession + "=" + p.sessionID + "; " + c.cfg.CookieAuth + "=" + tok, nil
 }
 
 func (c *HTTPCarrier) peerFor(addr netip.AddrPort) (*httpClientPeer, error) {
@@ -1322,6 +1330,16 @@ func (c *HTTPCarrier) peerFor(addr netip.AddrPort) (*httpClientPeer, error) {
 	return p, nil
 }
 
+// flushDelay returns a randomized small-batch flush delay for HTTP profiles.
+func (p *httpClientPeer) flushDelay() time.Duration {
+	return time.Duration(1+p.rng.Intn(6)) * time.Millisecond
+}
+
+// coalesceTarget returns a randomized plaintext coalescing target per flush.
+func (p *httpClientPeer) coalesceTarget() int {
+	return 2048 + p.rng.Intn(12*1024)
+}
+
 func (p *httpClientPeer) nextBatch(wait time.Duration, maxBytes int, pad bool) ([]byte, bool) {
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
@@ -1352,7 +1370,7 @@ func (p *httpClientPeer) nextBatch(wait time.Duration, maxBytes int, pad bool) (
 		}
 	}
 flush:
-	if pad && len(buf) < tcpMinRecord {
+	if pad && tcpMinRecord > 0 && len(buf) < tcpMinRecord {
 		target := tcpMinRecord + p.rng.Intn(tcpRecordJitter)
 		buf = appendPaddingFrame(buf, target-len(buf))
 	}
@@ -1457,6 +1475,7 @@ func (c *HTTPCarrier) runSplitHTTP(ctx context.Context, p *httpClientPeer) {
 	var pending []byte
 	var timer *time.Timer
 	var timerC <-chan time.Time
+	coalesceTarget := p.coalesceTarget()
 	flush := func() bool {
 		if len(pending) == 0 {
 			return true
@@ -1487,10 +1506,11 @@ func (c *HTTPCarrier) runSplitHTTP(ctx context.Context, p *httpClientPeer) {
 			}
 			continue
 		}
-		if len(pending) >= tcpCoalesceTarget {
+		if len(pending) >= coalesceTarget {
 			if !flush() {
 				return
 			}
+			coalesceTarget = p.coalesceTarget()
 			if timer != nil {
 				timer.Stop()
 				timerC = nil
@@ -1499,9 +1519,9 @@ func (c *HTTPCarrier) runSplitHTTP(ctx context.Context, p *httpClientPeer) {
 		}
 		if timerC == nil {
 			if timer == nil {
-				timer = time.NewTimer(tcpFlushDelay)
+				timer = time.NewTimer(p.flushDelay())
 			} else {
-				timer.Reset(tcpFlushDelay)
+				timer.Reset(p.flushDelay())
 			}
 			timerC = timer.C
 		}
@@ -1514,7 +1534,7 @@ func (c *HTTPCarrier) runPoll(ctx context.Context, p *httpClientPeer) {
 	// Upstream loop: batch queued frames and POST them.
 	go func() {
 		for {
-			buf, ok := p.nextBatch(10*time.Millisecond, 64*1024, true)
+			buf, ok := p.nextBatch(p.flushDelay(), p.coalesceTarget(), false)
 			if !ok {
 				return
 			}
@@ -1630,6 +1650,7 @@ func (c *HTTPCarrier) runGRPC(ctx context.Context, p *httpClientPeer) {
 	var pending []byte
 	var timer *time.Timer
 	var timerC <-chan time.Time
+	coalesceTarget := p.coalesceTarget()
 	flush := func() bool {
 		if len(pending) == 0 {
 			return true
@@ -1664,10 +1685,11 @@ func (c *HTTPCarrier) runGRPC(ctx context.Context, p *httpClientPeer) {
 			}
 			continue
 		}
-		if len(pending) >= tcpCoalesceTarget {
+		if len(pending) >= coalesceTarget {
 			if !flush() {
 				return
 			}
+			coalesceTarget = p.coalesceTarget()
 			if timer != nil {
 				timer.Stop()
 				timerC = nil
@@ -1676,9 +1698,9 @@ func (c *HTTPCarrier) runGRPC(ctx context.Context, p *httpClientPeer) {
 		}
 		if timerC == nil {
 			if timer == nil {
-				timer = time.NewTimer(tcpFlushDelay)
+				timer = time.NewTimer(p.flushDelay())
 			} else {
-				timer.Reset(tcpFlushDelay)
+				timer.Reset(p.flushDelay())
 			}
 			timerC = timer.C
 		}
@@ -1772,7 +1794,7 @@ func (c *HTTPCarrier) startWebSocket(ctx context.Context, p *httpClientPeer) err
 	go func() {
 		defer p.close()
 		for {
-			buf, ok := p.nextBatch(tcpFlushDelay, tcpCoalesceTarget, true)
+			buf, ok := p.nextBatch(p.flushDelay(), p.coalesceTarget(), false)
 			if !ok {
 				return
 			}
@@ -1821,6 +1843,12 @@ func newStreamCarrier(cfg *BindConfig, engine *EpochEngine, role string, onClose
 			UTLSProfiles:  tf.UTLSProfiles,
 			UTLSSpecFile:  tf.UTLSSpecFile,
 			ALPN:          tf.ALPN,
+			CookieSession: tf.CookieSession,
+			CookieAuth:    tf.CookieAuth,
+			PathStream:    tf.PathStream,
+			PathEvents:    tf.PathEvents,
+			PathUpload:    tf.PathUpload,
+			PathWS:        tf.PathWS,
 		})
 	}
 	return NewTCPCarrier(TCPCarrierConfig{
