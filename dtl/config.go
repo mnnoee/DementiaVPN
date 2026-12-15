@@ -67,6 +67,15 @@ type FileConfig struct {
 		FailbackTimeoutMS  int    `json:"failback_timeout_ms"`
 		IdleTimeoutMS      int    `json:"idle_timeout_ms"`
 	} `json:"tcp_fallback"`
+	MultiIP struct {
+		Enabled bool     `json:"enabled"`
+		Role    string   `json:"role"`
+		Pool    []string `json:"pool"`
+		UDPIn   []string `json:"udp_in"`
+		UDPOut  []string `json:"udp_out"`
+		TCPIn   []string `json:"tcp_in"`
+		TCPOut  []string `json:"tcp_out"`
+	} `json:"multi_ip"`
 }
 
 // BindConfigFromFile parses a Dementia JSON config file and returns the
@@ -154,6 +163,30 @@ func BindConfigFromFile(path string) ([]byte, BindConfig, error) {
 		} else if ap, err := netip.ParseAddrPort(tf.FallbackAddr); err == nil {
 			cfg.TCPFallback.FallbackAddr = ap
 		}
+	}
+	if fc.MultiIP.Enabled || len(fc.MultiIP.UDPIn)+len(fc.MultiIP.Pool)+len(fc.MultiIP.TCPIn) > 0 {
+		m := MultiIPConfig{Enabled: fc.MultiIP.Enabled, Role: fc.MultiIP.Role}
+		var err error
+		if m.Pool, err = parseMultiIPList("pool", fc.MultiIP.Pool); err != nil {
+			return nil, BindConfig{}, err
+		}
+		if m.UDPIn, err = parseMultiIPList("udp_in", fc.MultiIP.UDPIn); err != nil {
+			return nil, BindConfig{}, err
+		}
+		if m.UDPOut, err = parseMultiIPList("udp_out", fc.MultiIP.UDPOut); err != nil {
+			return nil, BindConfig{}, err
+		}
+		if m.TCPIn, err = parseMultiIPList("tcp_in", fc.MultiIP.TCPIn); err != nil {
+			return nil, BindConfig{}, err
+		}
+		if m.TCPOut, err = parseMultiIPList("tcp_out", fc.MultiIP.TCPOut); err != nil {
+			return nil, BindConfig{}, err
+		}
+		if err := m.validate(); err != nil {
+			return nil, BindConfig{}, err
+		}
+		m.normalize(cfg.TCPFallback.ListenAddr.IsValid())
+		cfg.MultiIP = m
 	}
 	return secret, cfg, nil
 }

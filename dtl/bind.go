@@ -91,6 +91,9 @@ type BindConfig struct {
 	VolumeProfiles []*TrafficProfile
 	// MaxPacketSize caps the outer UDP payload. Zero means MaxUDPPayload.
 	MaxPacketSize int
+	// MultiIP enables IP-hopping across a pool of server addresses and
+	// optional asymmetric ingress/egress mapping on the server.
+	MultiIP MultiIPConfig
 }
 
 // Bind implements conn.Bind: it wraps WireGuard datagrams into DTL packets and
@@ -114,6 +117,9 @@ type Bind struct {
 	shaper         *volumeShaper
 
 	portCounter atomic.Uint64
+	// slotCounter advances on every 5-tuple/slot rotation and selects the
+	// next Multi-IP address (by epoch/budget rotation).
+	slotCounter atomic.Uint64
 
 	activeDisguise   atomic.Uint32
 	slotDisguise     atomic.Uint32
@@ -187,11 +193,15 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 	// Drop disguises that cannot carry packets of the configured size:
 	// a 1400-byte DNS query or NTP packet is a DPI red flag.
 	disguises = filterDisguisesBySize(disguises, cfg.MaxPacketSize)
+	cfg.MultiIP.normalize(cfg.TCPFallback.ListenAddr.IsValid())
 	engine := NewEpochEngine(masterSecret, cfg.Epoch)
 	newUDP := func() *UDPCarrier {
 		udp := NewUDPCarrier(cfg.SourcePortHopping)
 		if cfg.GracePeriod > 0 {
 			udp.grace = cfg.GracePeriod
+		}
+		if cfg.MultiIP.isServer() {
+			udp.SetMultiBind(cfg.MultiIP.UDPIn, cfg.MultiIP.UDPOut)
 		}
 		return udp
 	}
@@ -213,6 +223,7 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 				IdleTimeout:   cfg.TCPFallback.IdleTimeout,
 				Engine:        engine,
 				DialAddr:      cfg.TCPFallback.RemoteAddr,
+				DialAddrs:     cfg.tcpDialAddrs(),
 			})
 		case cfg.TCPFallback.Enabled && cfg.TCPFallback.ListenAddr.IsValid():
 			// Server in dual-listen mode: UDP stays up while the TLS
@@ -228,6 +239,7 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 				IdleTimeout:   cfg.TCPFallback.IdleTimeout,
 				Engine:        engine,
 				DialAddr:      cfg.TCPFallback.RemoteAddr,
+				DialAddrs:     cfg.tcpDialAddrs(),
 			})
 			dual := newDualCarrier(newUDP(), tcp)
 			tcp.cfg.OnPeerClose = dual.dropRoute
@@ -399,6 +411,7 @@ func (b *Bind) maybeSwitchToTCP() {
 		IdleTimeout:   b.cfg.TCPFallback.IdleTimeout,
 		Engine:        b.engine,
 		DialAddr:      b.cfg.TCPFallback.RemoteAddr,
+		DialAddrs:     b.cfg.tcpDialAddrs(),
 	})
 	if _, err := tcp.Open(0); err != nil {
 		_ = tcp.Close()
@@ -471,7 +484,7 @@ func (b *Bind) probeUDP() bool {
 		if err != nil {
 			return false
 		}
-		if addr.Addr().Unmap() != dst.Addr().Unmap() {
+		if !b.cfg.MultiIP.Enabled && addr.Addr().Unmap() != dst.Addr().Unmap() {
 			continue
 		}
 		if b.probeResponseValid(buf[:n]) {
@@ -503,13 +516,14 @@ func (b *Bind) probeResponseValid(pkt []byte) bool {
 
 // probeDestination targets the UDP port the normal hopping path would use.
 func (b *Bind) probeDestination(addr netip.AddrPort, keys EpochKeys) netip.AddrPort {
+	ip := b.multiUDPAddr(addr.Addr())
 	if b.cfg.PortHopping {
-		return netip.AddrPortFrom(addr.Addr(), b.destinationPort(keys))
+		return netip.AddrPortFrom(ip, b.destinationPort(keys))
 	}
 	if p := uint16(b.canonicalPort.Load()); p != 0 {
-		return netip.AddrPortFrom(addr.Addr(), p)
+		return netip.AddrPortFrom(ip, p)
 	}
-	return addr
+	return netip.AddrPortFrom(ip, addr.Port())
 }
 
 // switchBackToUDP reopens the UDP carrier and closes the TCP one. wg0 keeps
@@ -518,10 +532,7 @@ func (b *Bind) switchBackToUDP() {
 	if !b.tcpOnly() {
 		return
 	}
-	udp := NewUDPCarrier(b.cfg.SourcePortHopping)
-	if b.cfg.GracePeriod > 0 {
-		udp.grace = b.cfg.GracePeriod
-	}
+	udp := b.newUDPCarrier()
 	if _, err := udp.Open(uint16(b.listenPort.Load())); err != nil {
 		if _, err := udp.Open(0); err != nil {
 			return
@@ -531,6 +542,19 @@ func (b *Bind) switchBackToUDP() {
 	b.rotationsWithoutRx.Store(0)
 	b.metrics.reset()
 	b.markPairRotated()
+}
+
+// newUDPCarrier creates a UDP carrier with the bind's grace and multi-bind
+// configuration. Used both initially and after TCP failback.
+func (b *Bind) newUDPCarrier() *UDPCarrier {
+	udp := NewUDPCarrier(b.cfg.SourcePortHopping)
+	if b.cfg.GracePeriod > 0 {
+		udp.grace = b.cfg.GracePeriod
+	}
+	if b.cfg.MultiIP.isServer() {
+		udp.SetMultiBind(b.cfg.MultiIP.UDPIn, b.cfg.MultiIP.UDPOut)
+	}
+	return udp
 }
 
 // Open binds the carrier on port (zero picks an ephemeral port).
@@ -589,12 +613,21 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	now := b.now()
 	keys := b.cache.currentKeys(now)
 
-	if b.noteEpoch(keys.EpochID) && !b.usingTCP() {
-		if err := b.getCarrier().Activate(); err != nil {
-			return err
+	if b.noteEpoch(keys.EpochID) {
+		if b.usingTCP() {
+			if b.multiTCPHopping() {
+				if err := b.getCarrier().Activate(); err != nil {
+					return err
+				}
+				b.markPairRotated()
+			}
+		} else {
+			if err := b.getCarrier().Activate(); err != nil {
+				return err
+			}
+			b.markPairRotated()
+			b.beginSlot()
 		}
-		b.markPairRotated()
-		b.beginSlot()
 	}
 	if !b.usingTCP() {
 		b.maybeRotate(keys)
@@ -740,6 +773,7 @@ func (b *Bind) markReceived() {
 // markPairRotated prepares the next send for a fresh 5-tuple: a session init
 // packet will precede the data and the byte budget starts over.
 func (b *Bind) markPairRotated() {
+	b.slotCounter.Add(1)
 	b.initPending.Store(true)
 	b.bytesOnPair.Store(0)
 }
@@ -796,15 +830,36 @@ func (b *Bind) routesTCP(addr netip.AddrPort) bool {
 // client switches to TCP the WireGuard endpoint may have roamed to a hopped
 // UDP source port, so the configured port is restored.
 func (b *Bind) sendDestination(addr netip.AddrPort, keys EpochKeys) netip.AddrPort {
+	dstIP := addr.Addr()
+	if !b.routesTCP(addr) {
+		dstIP = b.multiUDPAddr(dstIP)
+	}
 	switch {
 	case b.cfg.PortHopping && !b.routesTCP(addr):
-		return netip.AddrPortFrom(addr.Addr(), b.destinationPort(keys))
+		return netip.AddrPortFrom(dstIP, b.destinationPort(keys))
 	case b.tcpOnly() && !b.cfg.TCPFallback.ListenAddr.IsValid():
 		if p := uint16(b.canonicalPort.Load()); p != 0 {
-			return netip.AddrPortFrom(addr.Addr(), p)
+			return netip.AddrPortFrom(dstIP, p)
 		}
 	}
-	return addr
+	return netip.AddrPortFrom(dstIP, addr.Port())
+}
+
+// multiUDPAddr chooses the server IP for the current slot on a multi-IP
+// client. On the server (or when Multi-IP is off) the address is unchanged.
+func (b *Bind) multiUDPAddr(base netip.Addr) netip.Addr {
+	if !b.cfg.MultiIP.isClient() || len(b.cfg.MultiIP.UDPIn) == 0 {
+		return base
+	}
+	pool := b.cfg.MultiIP.UDPIn
+	idx := int(b.slotCounter.Load() % uint64(len(pool)))
+	return pool[idx]
+}
+
+// multiTCPHopping reports whether a TCP session should rotate across the
+// TCP destination pool at epoch boundaries.
+func (b *Bind) multiTCPHopping() bool {
+	return b.cfg.MultiIP.isClient() && len(b.cfg.MultiIP.TCPIn) > 1
 }
 
 // tcpOnly reports whether the active carrier is the pure TCP transport.

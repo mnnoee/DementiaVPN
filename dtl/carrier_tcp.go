@@ -68,6 +68,9 @@ type TCPCarrierConfig struct {
 	OnPeerClose func(netip.AddrPort)
 	// DialAddr overrides the client's TCP dial target (multi-IP).
 	DialAddr netip.AddrPort
+	// DialAddrs is a pool of client dial targets rotated per session
+	// (multi-IP TCP hopping). It takes precedence over DialAddr.
+	DialAddrs []netip.AddrPort
 	// Engine derives the per-epoch ClientHello authentication token.
 	Engine *EpochEngine
 }
@@ -143,13 +146,14 @@ type TCPCarrier struct {
 	cfg       TCPCarrierConfig
 	tlsServer *tls.Config
 
-	mu      sync.Mutex
-	ln      net.Listener
-	peers   map[netip.AddrPort]*tcpPeer
-	splices map[net.Conn]struct{}
-	mark    uint32
-	closed  bool
-	session *tcpSession
+	mu        sync.Mutex
+	ln        net.Listener
+	peers     map[netip.AddrPort]*tcpPeer
+	splices   map[net.Conn]struct{}
+	mark      uint32
+	closed    bool
+	session   *tcpSession
+	dialIndex atomic.Uint64
 
 	replayMu sync.Mutex
 	replay   map[[32]byte]time.Time
@@ -559,6 +563,22 @@ func (c *TCPCarrier) peerFor(addr netip.AddrPort) (*tcpPeer, error) {
 	return peer, nil
 }
 
+// dialTarget selects the physical TCP destination: a rotated pool entry
+// (multi-IP), a fixed DialAddr override, or the logical peer address.
+func (c *TCPCarrier) dialTarget(addr netip.AddrPort) netip.AddrPort {
+	if c.cfg.Role != "client" {
+		return addr
+	}
+	if len(c.cfg.DialAddrs) > 0 {
+		idx := int(c.dialIndex.Load() % uint64(len(c.cfg.DialAddrs)))
+		return c.cfg.DialAddrs[idx]
+	}
+	if c.cfg.DialAddr.IsValid() {
+		return c.cfg.DialAddr
+	}
+	return addr
+}
+
 func (c *TCPCarrier) dialLocked(addr netip.AddrPort) (*tcpPeer, error) {
 	if c.session == nil {
 		return nil, net.ErrClosed
@@ -567,9 +587,7 @@ func (c *TCPCarrier) dialLocked(addr netip.AddrPort) (*tcpPeer, error) {
 	// Multi-IP: the logical peer endpoint stays the UDP endpoint; only
 	// the TCP dial target is overridden, so WireGuard, the receive path
 	// and the UDP failback probe keep using the original address.
-	if c.cfg.Role == "client" && c.cfg.DialAddr.IsValid() {
-		addr = c.cfg.DialAddr
-	}
+	addr = c.dialTarget(addr)
 	session := c.session
 	d := net.Dialer{Timeout: 5 * time.Second, Control: tcpControl(c.mark)}
 	raw, err := d.Dial("tcp", addr.String())
@@ -853,6 +871,7 @@ func (c *TCPCarrier) Rotate() error {
 		c.mu.Unlock()
 		return nil
 	}
+	c.dialIndex.Add(1)
 	peers := make([]*tcpPeer, 0, len(c.peers))
 	for _, p := range c.peers {
 		peers = append(peers, p)

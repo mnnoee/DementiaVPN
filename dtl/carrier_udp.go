@@ -19,10 +19,26 @@ const (
 
 // inboundPacket is one datagram delivered by a socket reader.
 type inboundPacket struct {
-	buf  []byte
-	pool *[]byte
-	addr netip.AddrPort
-	sock *net.UDPConn
+	buf   []byte
+	pool  *[]byte
+	addr  netip.AddrPort
+	sock  *net.UDPConn
+	local netip.Addr // destination IP on a multi-bind server
+}
+
+// multiBind is the server-side set of UDP sockets, one bound to each local
+// server IP. It lets the daemon receive on every pool address and emit
+// replies from a selected source IP.
+type multiBind struct {
+	incoming chan inboundPacket
+	done     chan struct{}
+	socks    map[netip.Addr]*net.UDPConn
+	order    []netip.Addr
+}
+
+type lastLocalEntry struct {
+	ip netip.Addr
+	at time.Time
 }
 
 // socketState tracks a socket of the rotation set.
@@ -64,8 +80,18 @@ type UDPCarrier struct {
 	udp      *net.UDPConn
 	hopper   *hopper
 	prepared *net.UDPConn
+	multi    *multiBind
 	mark     uint32
 	bufPool  sync.Pool
+
+	// Multi-IP server configuration. bindAddrs is the union of ingress and
+	// egress addresses; replyMap maps an ingress local IP to the source IP
+	// replies should use (identity when no asymmetric mapping is configured).
+	bindAddrs []netip.Addr
+	replyMap  map[netip.Addr]netip.Addr
+
+	lastLocalMu sync.Mutex
+	lastLocal   map[netip.AddrPort]lastLocalEntry
 }
 
 var _ Carrier = (*UDPCarrier)(nil)
@@ -81,11 +107,47 @@ func NewUDPCarrier(sourcePortHopping bool) *UDPCarrier {
 	return c
 }
 
+// SetMultiBind configures the carrier as a multi-IP server: it binds one UDP
+// socket to every address in ingress (plus any distinct egress addresses), and
+// maps replies for a flow received on ingress[i] to source address egress[i].
+// If egress is empty or shorter than ingress, an identity mapping is used.
+func (c *UDPCarrier) SetMultiBind(ingress, egress []netip.Addr) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.bindAddrs = nil
+	c.replyMap = make(map[netip.Addr]netip.Addr)
+	seen := make(map[netip.Addr]bool)
+	add := func(ip netip.Addr) {
+		ip = ip.Unmap()
+		if !ip.IsValid() || seen[ip] {
+			return
+		}
+		seen[ip] = true
+		c.bindAddrs = append(c.bindAddrs, ip)
+	}
+	for i, ip := range ingress {
+		ip = ip.Unmap()
+		if !ip.IsValid() {
+			continue
+		}
+		add(ip)
+		out := ip
+		if i < len(egress) && egress[i].IsValid() {
+			out = egress[i].Unmap()
+		}
+		c.replyMap[ip] = out
+		add(out)
+	}
+}
+
 func (c *UDPCarrier) Open(port uint16) (uint16, error) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.udp != nil || c.hopper != nil {
+	if c.udp != nil || c.hopper != nil || c.multi != nil {
 		return 0, conn.ErrBindAlreadyOpen
+	}
+	if len(c.bindAddrs) > 0 {
+		return c.openMultiLocked(port)
 	}
 	udp, err := net.ListenUDP("udp", &net.UDPAddr{Port: int(port)})
 	if err != nil {
@@ -111,10 +173,57 @@ func (c *UDPCarrier) Open(port uint16) (uint16, error) {
 	return uint16(actual), nil
 }
 
+func (c *UDPCarrier) openMultiLocked(port uint16) (uint16, error) {
+	m := &multiBind{
+		incoming: make(chan inboundPacket, 512),
+		done:     make(chan struct{}),
+		socks:    make(map[netip.Addr]*net.UDPConn),
+	}
+	actual := port
+	closeAll := func() {
+		for _, sock := range m.socks {
+			sock.Close()
+		}
+		close(m.done)
+	}
+	for _, ip := range c.bindAddrs {
+		sock, err := net.ListenUDP("udp", &net.UDPAddr{IP: net.IP(ip.AsSlice()), Port: int(actual)})
+		if err != nil {
+			closeAll()
+			return 0, err
+		}
+		if actual == 0 {
+			actual = uint16(sock.LocalAddr().(*net.UDPAddr).Port)
+		}
+		if c.mark != 0 {
+			if err := applyMark(sock, c.mark); err != nil {
+				sock.Close()
+				closeAll()
+				return 0, err
+			}
+		}
+		m.socks[ip] = sock
+		m.order = append(m.order, ip)
+	}
+	c.multi = m
+	c.lastLocal = make(map[netip.AddrPort]lastLocalEntry)
+	for ip, sock := range m.socks {
+		c.startMultiReader(m, sock, ip)
+	}
+	return actual, nil
+}
+
 func (c *UDPCarrier) Close() error {
 	c.mu.Lock()
 	defer c.mu.Unlock()
 	var err error
+	if c.multi != nil {
+		close(c.multi.done)
+		for _, sock := range c.multi.socks {
+			sock.Close()
+		}
+		c.multi = nil
+	}
 	if c.hopper != nil {
 		close(c.hopper.done)
 		for sock := range c.hopper.sockets {
@@ -143,6 +252,13 @@ func (c *UDPCarrier) SetMark(mark uint32) error {
 			}
 		}
 	}
+	if c.multi != nil {
+		for _, sock := range c.multi.socks {
+			if err := applyMark(sock, mark); err != nil {
+				return err
+			}
+		}
+	}
 	return nil
 }
 
@@ -150,6 +266,11 @@ func (c *UDPCarrier) BatchSize() int { return 1 }
 
 func (c *UDPCarrier) SendTo(pkt []byte, addr netip.AddrPort) error {
 	c.mu.Lock()
+	if c.multi != nil {
+		m := c.multi
+		c.mu.Unlock()
+		return c.sendMulti(m, pkt, addr)
+	}
 	sock := c.udp
 	if c.hopper != nil {
 		sock = c.hopper.current
@@ -160,6 +281,68 @@ func (c *UDPCarrier) SendTo(pkt []byte, addr netip.AddrPort) error {
 	}
 	_, err := sock.WriteToUDPAddrPort(pkt, addr)
 	return err
+}
+
+func (c *UDPCarrier) sendMulti(m *multiBind, pkt []byte, addr netip.AddrPort) error {
+	src := c.multiSourceFor(addr)
+	c.mu.Lock()
+	sock := m.socks[src]
+	if sock == nil && len(m.order) > 0 {
+		sock = m.socks[m.order[0]]
+	}
+	c.mu.Unlock()
+	if sock == nil {
+		return net.ErrClosed
+	}
+	_, err := sock.WriteToUDPAddrPort(pkt, addr)
+	return err
+}
+
+func (c *UDPCarrier) multiSourceFor(addr netip.AddrPort) netip.Addr {
+	c.lastLocalMu.Lock()
+	ent, ok := c.lastLocal[addr]
+	c.lastLocalMu.Unlock()
+	if ok {
+		c.mu.Lock()
+		out, mapped := c.replyMap[ent.ip]
+		c.mu.Unlock()
+		if mapped {
+			return out
+		}
+		return ent.ip
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if len(c.bindAddrs) > 0 {
+		return c.bindAddrs[0]
+	}
+	return netip.Addr{}
+}
+
+func (c *UDPCarrier) recordLocal(remote netip.AddrPort, local netip.Addr) {
+	if !local.IsValid() {
+		return
+	}
+	now := time.Now()
+	c.lastLocalMu.Lock()
+	defer c.lastLocalMu.Unlock()
+	if c.lastLocal == nil {
+		c.lastLocal = make(map[netip.AddrPort]lastLocalEntry)
+	}
+	c.lastLocal[remote] = lastLocalEntry{ip: local, at: now}
+	if len(c.lastLocal) > 4096 {
+		for k, v := range c.lastLocal {
+			if now.Sub(v.at) > 10*time.Minute {
+				delete(c.lastLocal, k)
+			}
+		}
+		for k := range c.lastLocal {
+			if len(c.lastLocal) <= 2048 {
+				break
+			}
+			delete(c.lastLocal, k)
+		}
+	}
 }
 
 // Rotate opens a fresh local socket. Old sockets are kept for one generation
@@ -267,7 +450,11 @@ func (c *UDPCarrier) Receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (i
 	c.mu.Lock()
 	udp := c.udp
 	h := c.hopper
+	m := c.multi
 	c.mu.Unlock()
+	if m != nil {
+		return c.receiveMulti(m, bufs, sizes, eps)
+	}
 	if h != nil {
 		return c.receiveHopped(h, bufs, sizes, eps)
 	}
@@ -284,6 +471,47 @@ func (c *UDPCarrier) Receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (i
 	sizes[0] = n
 	eps[0] = &Endpoint{AddrPort: addr}
 	return 1, nil
+}
+
+func (c *UDPCarrier) receiveMulti(m *multiBind, bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
+	if len(bufs) == 0 {
+		return 0, nil
+	}
+	select {
+	case pkt := <-m.incoming:
+		defer c.bufPool.Put(pkt.pool)
+		n := copy(bufs[0], pkt.buf)
+		sizes[0] = n
+		eps[0] = &Endpoint{AddrPort: pkt.addr}
+		c.recordLocal(pkt.addr, pkt.local)
+		return 1, nil
+	case <-m.done:
+		return 0, net.ErrClosed
+	}
+}
+
+// startMultiReader pumps datagrams from one per-IP socket into the multi-bind
+// queue, remembering which local server IP received each packet.
+func (c *UDPCarrier) startMultiReader(m *multiBind, sock *net.UDPConn, local netip.Addr) {
+	go func() {
+		for {
+			bufp := c.bufPool.Get().(*[]byte)
+			buf := *bufp
+			n, addr, err := sock.ReadFromUDPAddrPort(buf)
+			if err != nil {
+				c.bufPool.Put(bufp)
+				return
+			}
+			select {
+			case m.incoming <- inboundPacket{buf: buf[:n], pool: bufp, addr: addr, sock: sock, local: local}:
+			case <-m.done:
+				c.bufPool.Put(bufp)
+				return
+			default:
+				c.bufPool.Put(bufp)
+			}
+		}
+	}()
 }
 
 func (c *UDPCarrier) receiveHopped(h *hopper, bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {

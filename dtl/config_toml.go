@@ -77,6 +77,15 @@ type TomlConfig struct {
 			FailbackTimeout  string `toml:"failback_timeout"`
 			IdleTimeout      string `toml:"idle_timeout"`
 		} `toml:"tcp_fallback"`
+		MultiIP struct {
+			Enabled bool     `toml:"enabled"`
+			Role    string   `toml:"role"`
+			Pool    []string `toml:"pool"`
+			UDPIn   []string `toml:"udp_in"`
+			UDPOut  []string `toml:"udp_out"`
+			TCPIn   []string `toml:"tcp_in"`
+			TCPOut  []string `toml:"tcp_out"`
+		} `toml:"multi_ip"`
 	} `toml:"dtl"`
 	Ephemeral struct {
 		Enabled     bool   `toml:"enabled"`
@@ -254,6 +263,32 @@ func BindConfigFromTOML(path string) ([]byte, BindConfig, error) {
 			}
 			cfg.TCPFallback.FallbackAddr = ap
 		}
+	}
+
+	mi := tc.DTL.MultiIP
+	if mi.Enabled || len(mi.UDPIn)+len(mi.Pool)+len(mi.TCPIn) > 0 {
+		m := MultiIPConfig{Enabled: mi.Enabled, Role: strings.ToLower(strings.TrimSpace(mi.Role))}
+		var err error
+		if m.Pool, err = parseMultiIPList("pool", mi.Pool); err != nil {
+			return nil, BindConfig{}, err
+		}
+		if m.UDPIn, err = parseMultiIPList("udp_in", mi.UDPIn); err != nil {
+			return nil, BindConfig{}, err
+		}
+		if m.UDPOut, err = parseMultiIPList("udp_out", mi.UDPOut); err != nil {
+			return nil, BindConfig{}, err
+		}
+		if m.TCPIn, err = parseMultiIPList("tcp_in", mi.TCPIn); err != nil {
+			return nil, BindConfig{}, err
+		}
+		if m.TCPOut, err = parseMultiIPList("tcp_out", mi.TCPOut); err != nil {
+			return nil, BindConfig{}, err
+		}
+		if err := m.validate(); err != nil {
+			return nil, BindConfig{}, err
+		}
+		m.normalize(cfg.TCPFallback.ListenAddr.IsValid())
+		cfg.MultiIP = m
 	}
 
 	switch mode := strings.ToLower(strings.TrimSpace(tc.DTL.VolumeProfile.Mode)); mode {
