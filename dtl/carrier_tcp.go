@@ -581,13 +581,19 @@ func (c *TCPCarrier) dialLocked(addr netip.AddrPort) (*tcpPeer, error) {
 		_ = tc.SetReadBuffer(128 * 1024)
 		_ = tc.SetWriteBuffer(128 * 1024)
 	}
+	// Use HelloChrome_120 instead of HelloChrome_Auto (Chrome 133): Chrome 133's
+	// post-quantum X25519MLKEM768 key_share inflates ClientHello to ~1730 B,
+	// splitting it across two TCP segments and triggering nDPI 6.1's
+	// NDPI_TLS_SUSPICIOUS_EXTENSION ("Invalid extension len", tls.c:2285).
+	// HelloChrome_120 stays ~517 B (single TCP segment) with standard Chrome
+	// TLS 1.3 extensions, all allowlisted by nDPI 6.1.
 	uconn := utls.UClient(raw, &utls.Config{
 		ServerName:         c.cfg.SelfSNI,
 		MinVersion:         tls.VersionTLS13,
 		MaxVersion:         tls.VersionTLS13,
 		InsecureSkipVerify: true,
 		NextProtos:         []string{"h2", "http/1.1"},
-	}, utls.HelloChrome_Auto)
+	}, utls.HelloChrome_120)
 	if err := uconn.BuildHandshakeState(); err != nil {
 		raw.Close()
 		return nil, err
