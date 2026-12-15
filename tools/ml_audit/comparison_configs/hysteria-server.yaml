@@ -1,0 +1,11 @@
+listen: :10000-10020
+tls:
+  cert: /etc/nginx/decoy/server.crt
+  key: /etc/nginx/decoy/server.key
+auth:
+  type: password
+  password: labpass2026
+quic:
+  maxIdleTimeout: 30s
+  disablePathMTUDiscovery: true
+udpIdleTimeout: 30s

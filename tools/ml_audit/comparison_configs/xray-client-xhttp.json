@@ -1,0 +1,51 @@
+{
+  "log": {
+    "loglevel": "warning"
+  },
+  "inbounds": [
+    {
+      "tag": "tun-in",
+      "protocol": "tun",
+      "settings": {
+        "name": "xray0",
+        "mtu": 1280,
+        "gateway": [
+          "10.200.0.1/30"
+        ]
+      }
+    }
+  ],
+  "outbounds": [
+    {
+      "tag": "proxy",
+      "protocol": "vless",
+      "settings": {
+        "address": "10.30.2.10",
+        "port": 443,
+        "id": "0bfd52f6-6309-48b3-a228-7061013dcf57",
+        "encryption": "none"
+      },
+      "streamSettings": {
+        "network": "xhttp",
+        "security": "tls",
+        "tlsSettings": {
+          "serverName": "dementia.home.arpa",
+          "fingerprint": "hellochrome_133",
+          "pinnedPeerCertSha256": "f4cfff65d28b10ce9ce40dcfda3945d737f9960b45a185e5d3a16b366d43b0c2",
+          "alpn": [
+            "h2",
+            "http/1.1"
+          ]
+        },
+        "xhttpSettings": {
+          "path": "/xhttp",
+          "host": "dementia.home.arpa",
+          "mode": "auto",
+          "xmux": {
+            "cMaxReuseTimes": "1-1"
+          }
+        }
+      }
+    }
+  ]
+}

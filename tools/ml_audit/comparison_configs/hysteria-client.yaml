@@ -1,0 +1,21 @@
+server: 10.30.2.10:10000-10020
+auth: labpass2026
+tls:
+  sni: dementia.home.arpa
+  ca: /root/ca.crt
+transport:
+  type: udp
+  udp:
+    hopInterval: 200ms
+quic:
+  maxIdleTimeout: 30s
+  keepAlivePeriod: 5s
+  disablePathMTUDiscovery: true
+tun:
+  name: hy0
+  mtu: 1280
+  address:
+    ipv4: 10.200.0.1/30
+  route:
+    ipv4:
+      - 10.30.2.20/32
