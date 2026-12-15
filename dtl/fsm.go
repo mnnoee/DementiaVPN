@@ -92,3 +92,201 @@ func (m *linkMetrics) reset() {
 	m.lastInterval = 0
 	m.lastRecv = time.Time{}
 }
+
+// Adaptive hopping policy ---------------------------------------------------
+//
+// Stealth mode starts in normal mode: flows live long enough to look like
+// real QUIC/STUN sessions (default 256 KiB-2 MiB or 15-60 s per 5-tuple).
+// When the FSM sees a stall after 12-32 KiB on one 5-tuple (the signature of
+// a 16 KiB per-flow throttle) it enters quota mode and shrinks the byte
+// budget to 8-11 KiB so rotations happen before the quota. Each successful
+// quota-mode flow advances an expansion level (8-11 -> 10-13 -> 12-15 KiB ->
+// normal budgets). A stall during expansion drops straight back to level 0.
+
+const (
+	adaptiveQuotaLevels = 4 // 0,1,2 quota steps; 3 = normal-budget probe
+)
+
+type adaptiveHoppingState struct {
+	mu             sync.Mutex
+	quota          bool
+	level          int
+	successes      int
+	stalls         int
+	transitions    int
+	lastStallBytes int
+}
+
+// AdaptiveHoppingState is a diagnostic snapshot of the adaptive hopping FSM.
+type AdaptiveHoppingState struct {
+	Enabled        bool
+	Mode           string
+	Level          int
+	BudgetMin      int
+	BudgetMax      int
+	Stalls         int
+	Successes      int
+	Transitions    int
+	LastStallBytes int
+}
+
+func (b *Bind) adaptiveAvailable() bool {
+	if !b.cfg.Hopping.Adaptive || b.usingTCP() {
+		return false
+	}
+	switch b.cfg.Hopping.Mode {
+	case HoppingBytes, HoppingHybrid:
+		return true
+	default:
+		return false
+	}
+}
+
+// adaptiveLevelBudgets returns the effective byte budget for the given quota
+// level. Level 3 (or normal mode) is the configured normal-mode budget.
+func adaptiveLevelBudgets(s HoppingSchedule, quota bool, level int) (int, int) {
+	if !quota || level >= adaptiveQuotaLevels-1 {
+		return s.BytesMin, s.BytesMax
+	}
+	add := level * 2048
+	lo := s.QuotaBytesMin + add
+	hi := s.QuotaBytesMax + add
+	const capBytes = 15 * 1024 // stay below the 16 KiB quota while probing
+	if hi > capBytes {
+		hi = capBytes
+	}
+	if lo > hi {
+		lo = hi
+	}
+	return lo, hi
+}
+
+// adaptiveScheduleLocked returns the active schedule while a.mu is held.
+func (b *Bind) adaptiveScheduleLocked(a *adaptiveHoppingState) HoppingSchedule {
+	s := b.cfg.Hopping
+	lo, hi := adaptiveLevelBudgets(s, a.quota, a.level)
+	s.BytesMin, s.BytesMax = lo, hi
+	return s
+}
+
+func (b *Bind) applyAdaptiveScheduleLocked(a *adaptiveHoppingState) {
+	s := b.adaptiveScheduleLocked(a)
+	b.planner.setSchedule(s)
+}
+
+// enterQuotaMode switches to quota mode (level 0) when the observed flow
+// bytes fall into the 16 KiB-throttle window. It returns true when a quota
+// pattern was recognized.
+func (b *Bind) enterQuotaMode(bytes int) bool {
+	if !b.adaptiveAvailable() {
+		return false
+	}
+	s := b.cfg.Hopping
+	if bytes < s.QuotaTriggerMin || bytes > s.QuotaTriggerMax {
+		return false
+	}
+	b.adaptive.mu.Lock()
+	b.adaptive.quota = true
+	b.adaptive.level = 0
+	b.adaptive.successes = 0
+	b.adaptive.stalls++
+	b.adaptive.lastStallBytes = bytes
+	b.adaptive.transitions++
+	b.applyAdaptiveScheduleLocked(&b.adaptive)
+	b.adaptive.mu.Unlock()
+	return true
+}
+
+// noteAdaptiveSuccess records a completed (non-stall) rotation in quota mode
+// and advances the expansion level after QuotaRecoverAfter successes.
+func (b *Bind) noteAdaptiveSuccess() {
+	if !b.adaptiveAvailable() {
+		return
+	}
+	b.adaptive.mu.Lock()
+	if !b.adaptive.quota {
+		b.adaptive.mu.Unlock()
+		return
+	}
+	b.adaptive.successes++
+	if b.adaptive.successes < b.cfg.Hopping.QuotaRecoverAfter {
+		b.adaptive.mu.Unlock()
+		return
+	}
+	b.adaptive.successes = 0
+	b.adaptive.transitions++
+	if b.adaptive.level < adaptiveQuotaLevels-1 {
+		b.adaptive.level++
+	} else {
+		// A full normal-budget flow completed under quota mode: recover.
+		b.adaptive.quota = false
+		b.adaptive.level = 0
+	}
+	b.applyAdaptiveScheduleLocked(&b.adaptive)
+	b.adaptive.mu.Unlock()
+}
+
+// AdaptiveHoppingState returns a diagnostic snapshot of the adaptive FSM.
+func (b *Bind) AdaptiveHoppingState() AdaptiveHoppingState {
+	b.adaptive.mu.Lock()
+	defer b.adaptive.mu.Unlock()
+	s := b.adaptiveScheduleLocked(&b.adaptive)
+	st := AdaptiveHoppingState{
+		Enabled:        b.adaptiveAvailable(),
+		Mode:           "normal",
+		Level:          b.adaptive.level,
+		BudgetMin:      s.BytesMin,
+		BudgetMax:      s.BytesMax,
+		Stalls:         b.adaptive.stalls,
+		Successes:      b.adaptive.successes,
+		Transitions:    b.adaptive.transitions,
+		LastStallBytes: b.adaptive.lastStallBytes,
+	}
+	if b.adaptive.quota {
+		st.Mode = "quota"
+	}
+	return st
+}
+
+// maybeAdaptiveQuotaStall is called by the background watchdog. It catches a
+// receive-side stall (download direction) after 12-32 KiB even when the
+// client has little to send, switches to quota mode and rotates to a fresh
+// source port. The next outbound packet (ACK/keepalive/handshake) carries the
+// new endpoint to the server.
+func (b *Bind) maybeAdaptiveQuotaStall() {
+	if !b.adaptiveAvailable() {
+		return
+	}
+	s := b.cfg.Hopping
+	bytes := int(b.bytesOnPair.Load())
+	if bytes < s.QuotaTriggerMin || bytes > s.QuotaTriggerMax {
+		return
+	}
+	lastRecv := b.recvMark.Load()
+	if lastRecv == 0 {
+		return
+	}
+	timeout := time.Duration(b.cfg.StallTimeoutMS) * time.Millisecond
+	if timeout <= 0 {
+		timeout = 3 * time.Second
+	}
+	nowN := time.Now().UnixNano()
+	if nowN-lastRecv < int64(timeout) {
+		return
+	}
+	lastSend := b.lastSend.Load()
+	lastAct := lastRecv
+	if lastSend > lastAct {
+		lastAct = lastSend
+	}
+	if nowN-lastAct > int64(10*timeout) {
+		return // long-idle flow, not a throttle stall
+	}
+	if nowN-b.lastRotate.Load() < int64(timeout) {
+		return
+	}
+	keys := b.cache.currentKeys(b.now())
+	if b.enterQuotaMode(bytes) {
+		b.rotateAndSwitch(keys)
+	}
+}

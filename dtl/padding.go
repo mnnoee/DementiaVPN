@@ -75,3 +75,55 @@ func FillPadding(dst []byte, fragments [][]byte, rng *rand.Rand) {
 		off += copy(dst[off:], f)
 	}
 }
+
+// FillLowPopcountPadding fills dst with pseudo-random bytes whose bits are
+// biased towards zero so the packet's average popcount stays at or below the
+// GFW's USENIX'23 Ex1 exemption threshold (<= 3.4 set bits per byte). The
+// padding region is not authenticated or parsed by the receiver; biasing it
+// only affects the first (session-init) packet so the encrypted-traffic
+// detector exempts the connection. The rest of the flow keeps the normal
+// confabulation fragments.
+func FillLowPopcountPadding(dst []byte, rng *rand.Rand) {
+	if len(dst) == 0 {
+		return
+	}
+	const bitNumerator = 35 // 35% ones => mean 2.8 bits per byte
+	for i := range dst {
+		var b byte
+		for bit := 0; bit < 8; bit++ {
+			if rng.Intn(100) < bitNumerator {
+				b |= 1 << bit
+			}
+		}
+		dst[i] = b
+	}
+}
+
+// ClampPopcountForExemption clears set bits in the padding tail until the
+// whole packet satisfies popcount(bytes)/len <= 3.4 (10*popcount <= 34*len).
+// The header/payload prefix before padStart is never modified.
+func ClampPopcountForExemption(pkt []byte, padStart int) {
+	if len(pkt) == 0 || padStart >= len(pkt) {
+		return
+	}
+	totalBits := 0
+	for _, b := range pkt {
+		totalBits += bitsSet8(b)
+	}
+	maxBits := (34 * len(pkt)) / 10
+	for i := len(pkt) - 1; i >= padStart && totalBits > maxBits; i-- {
+		for pkt[i] != 0 && totalBits > maxBits {
+			pkt[i] &= pkt[i] - 1 // clear the lowest set bit
+			totalBits--
+		}
+	}
+}
+
+func bitsSet8(b byte) int {
+	n := 0
+	for b != 0 {
+		b &= b - 1
+		n++
+	}
+	return n
+}

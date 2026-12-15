@@ -37,17 +37,23 @@ type TomlConfig struct {
 			DriftOffsetSec int `toml:"drift_offset_sec"`
 		} `toml:"epoch"`
 		Hopping struct {
-			Enabled     *bool  `toml:"enabled"`
-			Ports       string `toml:"ports"`
-			BasePort    uint16 `toml:"base_port"`
-			PortSpan    uint16 `toml:"port_span"`
-			Mode        string `toml:"mode"`
-			Selection   string `toml:"selection"`
-			Interval    string `toml:"interval"`
-			IntervalMin string `toml:"interval_min"`
-			IntervalMax string `toml:"interval_max"`
-			BytesMin    int    `toml:"bytes_min"`
-			BytesMax    int    `toml:"bytes_max"`
+			Enabled           *bool  `toml:"enabled"`
+			Ports             string `toml:"ports"`
+			BasePort          uint16 `toml:"base_port"`
+			PortSpan          uint16 `toml:"port_span"`
+			Mode              string `toml:"mode"`
+			Selection         string `toml:"selection"`
+			Interval          string `toml:"interval"`
+			IntervalMin       string `toml:"interval_min"`
+			IntervalMax       string `toml:"interval_max"`
+			BytesMin          int    `toml:"bytes_min"`
+			BytesMax          int    `toml:"bytes_max"`
+			Adaptive          *bool  `toml:"adaptive"`
+			QuotaBytesMin     int    `toml:"quota_bytes_min"`
+			QuotaBytesMax     int    `toml:"quota_bytes_max"`
+			QuotaTriggerMin   int    `toml:"quota_trigger_min"`
+			QuotaTriggerMax   int    `toml:"quota_trigger_max"`
+			QuotaRecoverAfter int    `toml:"quota_recover_after"`
 		} `toml:"hopping"`
 		Padding struct {
 			ActiveProfile string `toml:"active_profile"`
@@ -168,6 +174,31 @@ func BindConfigFromTOML(path string) ([]byte, BindConfig, error) {
 	cfg.Hopping, err = ParseHoppingSchedule(h.Mode, h.Selection, h.Interval, h.IntervalMin, h.IntervalMax, h.BytesMin, h.BytesMax)
 	if err != nil {
 		return nil, BindConfig{}, err
+	}
+	// Adaptive long-flow hopping is the default stealth policy. Explicit
+	// bytes/interval fields still win, preserving old fixed-budget configs.
+	adaptive := true
+	if h.Adaptive != nil {
+		adaptive = *h.Adaptive
+	}
+	if adaptive {
+		if h.BytesMin == 0 && h.BytesMax == 0 {
+			cfg.Hopping.BytesMin = 256 << 10
+			cfg.Hopping.BytesMax = 2 << 20
+		}
+		if h.Interval == "" && h.IntervalMin == "" && h.IntervalMax == "" {
+			cfg.Hopping.IntervalMin = 15 * time.Second
+			cfg.Hopping.IntervalMax = 60 * time.Second
+		}
+	}
+	cfg.Hopping.Adaptive = adaptive
+	cfg.Hopping.QuotaBytesMin = h.QuotaBytesMin
+	cfg.Hopping.QuotaBytesMax = h.QuotaBytesMax
+	cfg.Hopping.QuotaTriggerMin = h.QuotaTriggerMin
+	cfg.Hopping.QuotaTriggerMax = h.QuotaTriggerMax
+	cfg.Hopping.QuotaRecoverAfter = h.QuotaRecoverAfter
+	if adaptive {
+		adaptiveHoppingDefaults(&cfg.Hopping)
 	}
 
 	vrtc := tc.DTL.VRTC

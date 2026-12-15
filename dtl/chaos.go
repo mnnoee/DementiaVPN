@@ -56,6 +56,7 @@ func (b *Bind) runBackground(done <-chan struct{}) {
 			return
 		case <-watchdog.C:
 			b.maybeRotate(b.cache.currentKeys(b.now()))
+			b.maybeAdaptiveQuotaStall()
 			b.maybeSendTimeSync()
 			b.maybeFailbackToUDP()
 		case <-decoyC:

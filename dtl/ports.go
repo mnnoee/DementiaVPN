@@ -137,6 +137,41 @@ type HoppingSchedule struct {
 	IntervalMax time.Duration
 	BytesMin    int
 	BytesMax    int
+
+	// Adaptive enables the FSM-driven budget policy used by the stealth profile:
+	// normal mode keeps realistic long-lived flows (BytesMin/BytesMax, typically
+	// 256 KiB-2 MiB, or IntervalMin/IntervalMax, 15-60 s) and quota mode shrinks
+	// the byte budget to QuotaBytesMin/QuotaBytesMax when a stall is observed in
+	// the 12-32 KiB range (the classic 16 KiB per-flow throttle).
+	Adaptive          bool
+	QuotaBytesMin     int
+	QuotaBytesMax     int
+	QuotaTriggerMin   int
+	QuotaTriggerMax   int
+	QuotaRecoverAfter int
+}
+
+// adaptiveHoppingDefaults fills the quota-side parameters of an adaptive
+// schedule without touching explicit normal-mode budgets.
+func adaptiveHoppingDefaults(s *HoppingSchedule) {
+	if s.QuotaBytesMin <= 0 {
+		s.QuotaBytesMin = 8 * 1024
+	}
+	if s.QuotaBytesMax <= 0 {
+		s.QuotaBytesMax = 11 * 1024
+	}
+	if s.QuotaBytesMax < s.QuotaBytesMin {
+		s.QuotaBytesMax = s.QuotaBytesMin
+	}
+	if s.QuotaTriggerMin <= 0 {
+		s.QuotaTriggerMin = 12 * 1024
+	}
+	if s.QuotaTriggerMax < s.QuotaTriggerMin {
+		s.QuotaTriggerMax = 32 * 1024
+	}
+	if s.QuotaRecoverAfter <= 0 {
+		s.QuotaRecoverAfter = 4
+	}
 }
 
 func parseDurationField(name, v string) (time.Duration, error) {
@@ -221,6 +256,21 @@ func newRotationPlanner(s HoppingSchedule) *rotationPlanner {
 	p := &rotationPlanner{sched: s}
 	p.reset(time.Now(), 0)
 	return p
+}
+
+// setSchedule swaps the active budget schedule. The next reset() re-arms the
+// trigger with the new values; existing timers are kept until then.
+func (p *rotationPlanner) setSchedule(s HoppingSchedule) {
+	p.mu.Lock()
+	p.sched = s
+	p.mu.Unlock()
+}
+
+// schedule returns a copy of the active schedule.
+func (p *rotationPlanner) schedule() HoppingSchedule {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.sched
 }
 
 // reset re-arms the trigger after a rotation.

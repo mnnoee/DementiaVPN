@@ -54,3 +54,28 @@ func TestFillPaddingNoFragments(t *testing.T) {
 		t.Fatal("random fallback left the buffer zeroed")
 	}
 }
+
+func TestInitPacketGFWPopcountExemption(t *testing.T) {
+	cfg := testBindConfig()
+	cfg.Disguises = []Disguise{quicDisguise{}, stunDisguise{}, dnsDisguise{}, ntpDisguise()}
+	b := NewBind(testSecret(), cfg)
+	keys := b.cache.currentKeys(b.now())
+	for idx := range cfg.Disguises {
+		b.activeDisguise.Store(uint32(idx))
+		b.slotDisguise.Store(uint32(idx))
+		for n := 0; n < 100; n++ {
+			pkt, err := b.seal(keys, uint64(n+1), FlagDecoy, nil, true)
+			if err != nil {
+				t.Fatalf("disguise %d: seal init: %v", idx, err)
+			}
+			bits := 0
+			for _, by := range pkt {
+				bits += bitsSet8(by)
+			}
+			if bits*10 > 34*len(pkt) {
+				t.Fatalf("disguise %d: init packet popcount %d/%d = %.3f > 3.4",
+					idx, bits, len(pkt), float64(bits)/float64(len(pkt)))
+			}
+		}
+	}
+}

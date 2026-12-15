@@ -166,6 +166,7 @@ type Bind struct {
 	epochRotations     atomic.Int32
 	rotationEpoch      atomic.Uint64
 	metrics            linkMetrics
+	adaptive           adaptiveHoppingState
 
 	chaosMu   sync.Mutex
 	chaosDone chan struct{}
@@ -376,19 +377,29 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 		}
 	}
 	if b.cfg.Hopping.Mode == "" {
-		bytesMin, bytesMax := 10240, 12288
+		bytesMin, bytesMax := 256<<10, 2<<20
+		intervalMin, intervalMax := 15*time.Second, 60*time.Second
+		adaptive := true
 		if cfg.ByteBudget > 0 {
-			// Backward compatibility with the old byte_budget field.
+			// Backward compatibility with the old byte_budget field: keep
+			// the explicit fixed byte budget rather than the adaptive long
+			// flow policy.
 			bytesMin, bytesMax = cfg.ByteBudget, cfg.ByteBudget
+			intervalMin, intervalMax = 5*time.Second, 20*time.Second
+			adaptive = false
 		}
 		b.cfg.Hopping = HoppingSchedule{
 			Mode:        HoppingHybrid,
 			Selection:   SelectEpochDeterministic,
-			IntervalMin: 5 * time.Second,
-			IntervalMax: 20 * time.Second,
+			IntervalMin: intervalMin,
+			IntervalMax: intervalMax,
 			BytesMin:    bytesMin,
 			BytesMax:    bytesMax,
+			Adaptive:    adaptive,
 		}
+	}
+	if b.cfg.Hopping.Adaptive {
+		adaptiveHoppingDefaults(&b.cfg.Hopping)
 	}
 	b.ports = b.cfg.Ports
 	b.planner = newRotationPlanner(b.cfg.Hopping)
@@ -1147,6 +1158,9 @@ func (b *Bind) maybeRotate(keys EpochKeys) {
 	if now-b.lastRotate.Load() < int64(timeout) {
 		return
 	}
+	// A stall after 12-32 KiB is the signature of a 16 KiB per-flow quota:
+	// switch the adaptive FSM into quota mode before rotating.
+	b.enterQuotaMode(int(b.bytesOnPair.Load()))
 	// One-way flows (media, RTP) never receive anything. After a couple of
 	// blind rotations stop churning sockets until the epoch changes or the
 	// peer speaks again: otherwise every 5-tuple lives for ~2 packets.
@@ -1195,6 +1209,7 @@ func (b *Bind) degradeNow() {
 	if now-b.lastRotate.Load() < int64(time.Duration(b.cfg.StallTimeoutMS)*time.Millisecond) {
 		return
 	}
+	b.enterQuotaMode(int(b.bytesOnPair.Load()))
 	b.rotateAndSwitch(b.cache.currentKeys(b.now()))
 }
 
@@ -1244,6 +1259,7 @@ func (b *Bind) maybeBudgetRotate(keys EpochKeys) {
 	_ = b.getCarrier().Activate()
 	b.markPairRotated()
 	b.beginSlot()
+	b.noteAdaptiveSuccess()
 	b.planner.reset(now, 0)
 }
 
@@ -1336,7 +1352,12 @@ func (b *Bind) seal(keys EpochKeys, seq uint64, flags uint8, payload []byte, ini
 	copy(pkt, outer)
 	copy(pkt[len(outer):], hdr[:])
 	copy(pkt[len(outer)+HeaderSize:], payload)
-	FillPadding(pkt[base:], b.cfg.PaddingFragments, rng)
+	if init {
+		FillLowPopcountPadding(pkt[base:], rng)
+		ClampPopcountForExemption(pkt, base)
+	} else {
+		FillPadding(pkt[base:], b.cfg.PaddingFragments, rng)
+	}
 	b.rate.note(target, time.Now())
 	return pkt, nil
 }
