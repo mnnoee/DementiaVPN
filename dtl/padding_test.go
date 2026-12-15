@@ -117,16 +117,21 @@ func TestCompactDecoyPackets(t *testing.T) {
 	cfg.Disguises = []Disguise{quicDisguise{}, stunDisguise{}, dtlsDisguise{}, dnsDisguise{}, ntpDisguise()}
 	b := NewBind(testSecret(), cfg)
 	keys := b.cache.currentKeys(b.now())
-	for idx := range cfg.Disguises {
+	for idx := range b.disguises {
 		b.activeDisguise.Store(uint32(idx))
 		b.slotDisguise.Store(uint32(idx))
+		baseLen := b.disguises[idx].HeaderLen(false) + HeaderSize
 		for n := 0; n < 50; n++ {
 			pkt, err := b.seal(keys, uint64(n+1), FlagDecoy, nil, false)
 			if err != nil {
 				t.Fatalf("disguise %d: seal decoy: %v", idx, err)
 			}
-			if len(pkt) < 42 || len(pkt) > 67 {
-				t.Fatalf("disguise %d: compact decoy outer len %d outside 42..67", idx, len(pkt))
+			if baseLen <= 52 {
+				if len(pkt) < baseLen || len(pkt) > 52 {
+					t.Fatalf("disguise %d: compact decoy outer len %d outside %d..52", idx, len(pkt), baseLen)
+				}
+			} else if len(pkt) != baseLen {
+				t.Fatalf("disguise %d: compact decoy outer len %d != base %d", idx, len(pkt), baseLen)
 			}
 		}
 	}

@@ -1376,12 +1376,13 @@ func (c *HTTPCarrier) peerFor(addr netip.AddrPort) (*httpClientPeer, error) {
 
 // flushDelay returns a randomized small-batch flush delay for HTTP profiles.
 func (p *httpClientPeer) flushDelay() time.Duration {
-	return sampleLognormalDuration(p.rng, 300*time.Microsecond, 8*time.Millisecond)
+	return sampleLognormalDuration(p.rng, time.Millisecond, 12*time.Millisecond)
 }
 
-// coalesceTarget returns a heavy-tailed plaintext coalescing target per flush.
+// coalesceTarget returns a heavy-tailed plaintext coalescing target per flush
+// (2-32 KiB), widening bursts while keeping A5-style variability.
 func (p *httpClientPeer) coalesceTarget() int {
-	return sampleLognormalInt(p.rng, 256, 16*1024)
+	return sampleLognormalInt(p.rng, 2048, 32*1024)
 }
 
 // sampleLifetime returns a lognormal connection lifetime in the configured

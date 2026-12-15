@@ -531,11 +531,11 @@ func TestHTTPSessionLifetimeAndChunkDistribution(t *testing.T) {
 	}
 	for i := 0; i < 200; i++ {
 		ct := p.coalesceTarget()
-		if ct < 256 || ct > 16*1024 {
+		if ct < 2048 || ct > 32*1024 {
 			t.Fatalf("coalesce target %d out of range", ct)
 		}
 		fd := p.flushDelay()
-		if fd < 300*time.Microsecond || fd > 8*time.Millisecond {
+		if fd < time.Millisecond || fd > 12*time.Millisecond {
 			t.Fatalf("flush delay %v out of range", fd)
 		}
 	}

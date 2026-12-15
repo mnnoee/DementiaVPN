@@ -201,7 +201,7 @@ func (s *volumeShaper) Delay(prof *TrafficProfile, now time.Time) time.Duration 
 
 // sampleBurstLen draws a lognormal burst length (packets) clamped to 3..48.
 func (s *volumeShaper) sampleBurstLen() int {
-	v := math.Exp(math.Log(10.0) + 0.5*s.rng.NormFloat64())
+	v := math.Exp(math.Log(12.0) + 0.5*s.rng.NormFloat64())
 	if v < 3 {
 		return 3
 	}
@@ -214,7 +214,7 @@ func (s *volumeShaper) sampleBurstLen() int {
 // samplePause draws a lognormal pause clamped to 0.3..15 ms so a 20 ms RTP
 // stream keeps max gap well below 50 ms.
 func (s *volumeShaper) samplePause() time.Duration {
-	ms := math.Exp(math.Log(1.5) + 0.9*s.rng.NormFloat64())
+	ms := math.Exp(math.Log(0.25) + 1.6*s.rng.NormFloat64())
 	if ms < 0.3 {
 		ms = 0.3
 	}

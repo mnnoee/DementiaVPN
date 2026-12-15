@@ -1322,16 +1322,12 @@ func (b *Bind) seal(keys EpochKeys, seq uint64, flags uint8, payload []byte, ini
 	rng := packetRNG(keys, seq)
 	compactDecoy := flags == FlagDecoy && !init
 	if compactDecoy {
-		// Compact ACK/STUN-sized cover/decoy packet: 42..67 B outer UDP
-		// payload (70..95 B on the wire with IPv4+UDP headers). Never inflate
-		// it to a profile bulk size.
-		const compactMin, compactMax = 42, 67
+		// Compact ACK/STUN-sized cover/decoy packet: keep the outer header
+		// and add only a small 0..(52-base) jitter (<=94 B on the wire with
+		// IPv4+UDP headers). Never inflate it to a profile bulk size.
+		const compactMax = 52
 		if base <= compactMax {
-			lo := compactMin
-			if base > lo {
-				lo = base
-			}
-			target = lo + rng.Intn(compactMax-lo+1)
+			target = base + rng.Intn(compactMax-base+1)
 		}
 	} else if init {
 		// Session init packets keep their protocol-defined minimum size; no

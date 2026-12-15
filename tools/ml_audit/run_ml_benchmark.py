@@ -261,7 +261,13 @@ def capture_one(workdir, tag, bench, cls, session, binary_ready=True):
     print(f"[capture] {tag} {bench} {cls} session {session}", flush=True)
     restart_server(bench)
     restart_client(bench)
-    wait_seconds(1.2)
+    wait_seconds(0.8)
+    # Keep the inner TUN MTU at 1280 for both benchmarks (MTU 1100 was tried
+    # in Cycle 3 and broke HTTP/3 QUIC: 0/140 requests because of inner DF
+    # fragmentation).
+    qm_exec(VM407, "ip link set wg1 mtu 1280")
+    pct_exec(CT411, "ip link set wg0 mtu 1280")
+    wait_seconds(0.4)
     set_route(mode)
     # warm up the path before opening the capture (established tunnel / verified HTTPS)
     if mode == "tunnel":
@@ -745,7 +751,7 @@ def main():
             summary["benchmarks"][bench] = compact_summary(res)
         # merge with existing summaries if running one benchmark at a time
         sp = workdir / "summary.json"
-        if sp.exists() and not (a.capture or a.extract_only):
+        if sp.exists() and not a.extract_only:
             try:
                 old = json.loads(sp.read_text())
                 old.setdefault("benchmarks", {}).update(summary["benchmarks"])

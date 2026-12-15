@@ -720,13 +720,13 @@ func newPeerRNG() *mrand.Rand {
 // flushDelay returns a randomized small-batch flush delay (1-6 ms) so record
 // boundaries do not form a fixed periodic signature.
 func (p *tcpPeer) flushDelay() time.Duration {
-	return sampleLognormalDuration(p.rng, 300*time.Microsecond, 8*time.Millisecond)
+	return sampleLognormalDuration(p.rng, time.Millisecond, 12*time.Millisecond)
 }
 
 // coalesceTarget returns a heavy-tailed plaintext coalescing target
-// (256 B - 16 KiB) per flush epoch, matching variable HTTP/2 DATA burst sizes.
+// (2-32 KiB) per flush epoch, matching variable HTTP/2 DATA burst sizes.
 func (p *tcpPeer) coalesceTarget() int {
-	return sampleLognormalInt(p.rng, 256, 16*1024)
+	return sampleLognormalInt(p.rng, 2048, 32*1024)
 }
 
 func (c *TCPCarrier) startPeer(p *tcpPeer) {
