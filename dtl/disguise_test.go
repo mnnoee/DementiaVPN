@@ -199,3 +199,70 @@ func TestStrictPoolSkipsSmallDisguises(t *testing.T) {
 		t.Fatalf("strict data plane has %d disguises, want quic+stun", len(b.disguises))
 	}
 }
+
+func TestDTLSDisguiseStructure(t *testing.T) {
+	d := dtlsDisguise{}
+	if d.PortMode() != PortModeAny {
+		t.Fatal("DTLS must use PortModeAny")
+	}
+	r := bytes.NewReader(fixedBytes(512, 0x3c))
+	h, err := d.BuildSessionInit(r, d.MinSessionInitSize())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(h) != dtlsInitOuterLen || h[0] != 0x16 || h[1] != 0xfe || h[2] != 0xfd {
+		t.Fatalf("bad DTLS init record header %x", h[:13])
+	}
+	if got := int(binary.BigEndian.Uint16(h[11:13])); got != dtlsHandshakeHdrLen+87 {
+		t.Fatalf("ClientHello record len = %d", got)
+	}
+	if h[13] != 0x01 || h[112] != 0x17 || h[113] != 0xfe || h[114] != 0xfd {
+		t.Fatalf("bad DTLS handshake/app-data framing %x", h[108:125])
+	}
+	if got := int(binary.BigEndian.Uint16(h[123:125])); got != d.MinSessionInitSize()-dtlsInitOuterLen {
+		t.Fatalf("second DTLS record length = %d", got)
+	}
+	full := append(append([]byte{}, h...), make([]byte, d.MinSessionInitSize()-len(h))...)
+	if outer, ok := d.UnwrapData(full); !ok || outer != dtlsInitOuterLen {
+		t.Fatalf("UnwrapData init = %d,%v", outer, ok)
+	}
+	bits := 0
+	for _, b := range h {
+		bits += bitsSet8(b)
+	}
+	if bits*10 > 34*len(h) {
+		t.Fatalf("DTLS init ClientHello popcount %d/%d = %.3f > 3.4", bits, len(h), float64(bits)/float64(len(h)))
+	}
+	w, err := d.WrapData(bytes.NewReader(fixedBytes(512, 0x55)), 300)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if w[0] != 0x17 || w[1] != 0xfe || w[2] != 0xfd {
+		t.Fatalf("bad DTLS app data header %x", w[:13])
+	}
+	if got := int(binary.BigEndian.Uint16(w[11:13])); got != 300-dtlsRecordHeaderLen {
+		t.Fatalf("app data record length = %d", got)
+	}
+	full = append(append([]byte{}, w...), make([]byte, 300-len(w))...)
+	if outer, ok := d.UnwrapData(full); !ok || outer != dtlsDataOuterLen {
+		t.Fatalf("UnwrapData app = %d,%v", outer, ok)
+	}
+	reply := d.BuildProbeReply(h)
+	if len(reply) < 25 || reply[0] != 0x16 || reply[13] != 0x03 {
+		t.Fatalf("bad DTLS probe reply %x", reply)
+	}
+	foundGM, foundChaos := false, false
+	for _, x := range DefaultPools()["gaming_media"] {
+		if x.Name() == "dtls" {
+			foundGM = true
+		}
+	}
+	for _, x := range DefaultPools()["full_chaos"] {
+		if x.Name() == "dtls" {
+			foundChaos = true
+		}
+	}
+	if !foundGM || !foundChaos {
+		t.Fatalf("dtls missing from pools: gaming_media=%v full_chaos=%v", foundGM, foundChaos)
+	}
+}

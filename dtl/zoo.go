@@ -9,6 +9,7 @@ func Zoo() []Disguise {
 	return []Disguise{
 		quicDisguise{},
 		stunDisguise{},
+		dtlsDisguise{},
 		dnsDisguise{},
 		ntpDisguise(),
 		rtpDisguise("rtp", 111),
@@ -47,7 +48,7 @@ func DefaultPools() map[string][]Disguise {
 		// For networks with hard UDP allowlists.
 		"strict": pick("quic", "stun", "dns", "ntp"),
 		// Media, VoIP and gaming traffic.
-		"gaming_media": pick("stun", "rtp", "discord-voice", "raknet", "srt", "sip", "quic"),
+		"gaming_media": pick("stun", "dtls", "rtp", "discord-voice", "raknet", "srt", "sip", "quic"),
 		// Infrastructure and IoT (often forgotten by filters).
 		"infra_iot": pick("snmp", "coap", "dns", "ntp", "syslog", "tftp", "radius", "vxlan", "geneve"),
 		// Everything, including infrastructure protocols.

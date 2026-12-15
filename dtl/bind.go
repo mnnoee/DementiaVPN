@@ -216,7 +216,7 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 	// Drop disguises that cannot carry packets of the configured size:
 	// a 1400-byte DNS query or NTP packet is a DPI red flag.
 	disguises = filterDisguisesBySize(disguises, cfg.MaxPacketSize)
-	cfg.MultiIP.normalize(cfg.TCPFallback.ListenAddr.IsValid())
+	cfg.MultiIP.normalize(streamListenConfigured(cfg.TCPFallback))
 	engine := NewEpochEngine(masterSecret, cfg.Epoch)
 	newUDP := func() *UDPCarrier {
 		udp := NewUDPCarrier(cfg.SourcePortHopping)
@@ -233,39 +233,22 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 		switch {
 		case cfg.TCPFallback.Enabled && cfg.TCPFallback.Force:
 			role := "client"
-			if cfg.TCPFallback.ListenAddr.IsValid() {
+			if streamListenConfigured(cfg.TCPFallback) {
 				role = "server"
 			}
-			carrier = NewTCPCarrier(TCPCarrierConfig{
-				Role:          role,
-				SelfSNI:       cfg.TCPFallback.SelfSNI,
-				ListenAddr:    cfg.TCPFallback.ListenAddr,
-				FallbackAddr:  cfg.TCPFallback.FallbackAddr,
-				FallbackUnix:  cfg.TCPFallback.FallbackUnix,
-				SendQueueSize: cfg.TCPFallback.SendQueueSize,
-				IdleTimeout:   cfg.TCPFallback.IdleTimeout,
-				Engine:        engine,
-				DialAddr:      cfg.TCPFallback.RemoteAddr,
-				DialAddrs:     cfg.tcpDialAddrs(),
+			carrier = newStreamCarrier(&cfg, engine, role, nil)
+		case cfg.TCPFallback.Enabled && streamListenConfigured(cfg.TCPFallback):
+			// Server in dual-listen mode: UDP stays up while the stream
+			// listener (standalone TLS or Nginx-first HTTP zoo) is
+			// available from the start, so a client can fall back
+			// without any action on this side.
+			var dual *dualCarrier
+			stream := newStreamCarrier(&cfg, engine, "server", func(addr netip.AddrPort) {
+				if dual != nil {
+					dual.dropRoute(addr)
+				}
 			})
-		case cfg.TCPFallback.Enabled && cfg.TCPFallback.ListenAddr.IsValid():
-			// Server in dual-listen mode: UDP stays up while the TLS
-			// listener is available from the start, so a client can
-			// fall back without any action on this side.
-			tcp := NewTCPCarrier(TCPCarrierConfig{
-				Role:          "server",
-				SelfSNI:       cfg.TCPFallback.SelfSNI,
-				ListenAddr:    cfg.TCPFallback.ListenAddr,
-				FallbackAddr:  cfg.TCPFallback.FallbackAddr,
-				FallbackUnix:  cfg.TCPFallback.FallbackUnix,
-				SendQueueSize: cfg.TCPFallback.SendQueueSize,
-				IdleTimeout:   cfg.TCPFallback.IdleTimeout,
-				Engine:        engine,
-				DialAddr:      cfg.TCPFallback.RemoteAddr,
-				DialAddrs:     cfg.tcpDialAddrs(),
-			})
-			dual := newDualCarrier(newUDP(), tcp)
-			tcp.cfg.OnPeerClose = dual.dropRoute
+			dual = newDualCarrier(newUDP(), stream)
 			carrier = dual
 		default:
 			carrier = newUDP()
@@ -438,21 +421,10 @@ func (b *Bind) maybeSwitchToTCP() {
 		return
 	}
 	role := "client"
-	if b.cfg.TCPFallback.ListenAddr.IsValid() {
+	if streamListenConfigured(b.cfg.TCPFallback) {
 		role = "server"
 	}
-	tcp := NewTCPCarrier(TCPCarrierConfig{
-		Role:          role,
-		SelfSNI:       b.cfg.TCPFallback.SelfSNI,
-		ListenAddr:    b.cfg.TCPFallback.ListenAddr,
-		FallbackAddr:  b.cfg.TCPFallback.FallbackAddr,
-		FallbackUnix:  b.cfg.TCPFallback.FallbackUnix,
-		SendQueueSize: b.cfg.TCPFallback.SendQueueSize,
-		IdleTimeout:   b.cfg.TCPFallback.IdleTimeout,
-		Engine:        b.engine,
-		DialAddr:      b.cfg.TCPFallback.RemoteAddr,
-		DialAddrs:     b.cfg.tcpDialAddrs(),
-	})
+	tcp := newStreamCarrier(&b.cfg, b.engine, role, nil)
 	if _, err := tcp.Open(0); err != nil {
 		_ = tcp.Close()
 		return
@@ -584,6 +556,12 @@ func (b *Bind) switchBackToUDP() {
 	b.markPairRotated()
 }
 
+// newStreamCarrier creates the configured stream fallback carrier (standalone
+// TLS or Nginx-first HTTP/HTTPS zoo).
+func (b *Bind) newStreamCarrier(role string) Carrier {
+	return newStreamCarrier(&b.cfg, b.engine, role, nil)
+}
+
 // newUDPCarrier creates a UDP carrier with the bind's grace and multi-bind
 // configuration. Used both initially and after TCP failback.
 func (b *Bind) newUDPCarrier() *UDPCarrier {
@@ -653,7 +631,7 @@ func (b *Bind) Wipe() {
 // isServerRole reports whether this bind is a server that can answer clients:
 // dual-listen TCP server, explicit multi-IP server, or ephemeral server.
 func (b *Bind) isServerRole() bool {
-	return b.cfg.TCPFallback.ListenAddr.IsValid() ||
+	return streamListenConfigured(b.cfg.TCPFallback) ||
 		b.cfg.MultiIP.isServer() ||
 		(b.cfg.Ephemeral.Enabled && b.cfg.Ephemeral.Role == "server")
 }
@@ -805,9 +783,14 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	now := b.now()
 	keys := b.cache.currentKeys(now)
 
+	hadEpoch := b.hasEpoch.Load()
 	if b.noteEpoch(keys.EpochID) {
 		if b.usingTCP() {
-			if b.multiTCPHopping() {
+			rotate := b.multiTCPHopping()
+			if rc, ok := b.getCarrier().(interface{ RotateOnEpoch() bool }); ok && rc.RotateOnEpoch() && hadEpoch {
+				rotate = true
+			}
+			if rotate {
 				if err := b.getCarrier().Activate(); err != nil {
 					return err
 				}
@@ -1050,7 +1033,7 @@ func (b *Bind) randomPort() uint16 {
 // destination port: the TCP listener has its own port.
 func (b *Bind) carrierHasTCP() bool {
 	switch c := b.getCarrier().(type) {
-	case *TCPCarrier:
+	case *TCPCarrier, *HTTPCarrier:
 		return true
 	case *dualCarrier:
 		return c.hasTCP()
@@ -1062,7 +1045,7 @@ func (b *Bind) carrierHasTCP() bool {
 // transport: always on a TCP-only carrier, per-peer on a dual-listen one.
 func (b *Bind) routesTCP(addr netip.AddrPort) bool {
 	switch c := b.getCarrier().(type) {
-	case *TCPCarrier:
+	case *TCPCarrier, *HTTPCarrier:
 		return true
 	case *dualCarrier:
 		return c.usesTCP(addr)
@@ -1109,8 +1092,11 @@ func (b *Bind) multiTCPHopping() bool {
 
 // tcpOnly reports whether the active carrier is the pure TCP transport.
 func (b *Bind) tcpOnly() bool {
-	_, ok := b.getCarrier().(*TCPCarrier)
-	return ok
+	switch b.getCarrier().(type) {
+	case *TCPCarrier, *HTTPCarrier:
+		return true
+	}
+	return false
 }
 
 // usingTCP reports whether the bind is currently operating over a persistent
@@ -1545,7 +1531,9 @@ const maxPeerRoutes = 4096
 // dual-listen mode). Both are read by pump goroutines that feed one receive
 // channel; replies follow the transport of the peer's last valid packet.
 type dualCarrier struct {
-	udp *UDPCarrier
+	udp    *UDPCarrier
+	stream Carrier
+	// tcp aliases stream for standalone TLS tests and inspection.
 	tcp *TCPCarrier
 
 	// The device may Close and re-Open a bind (UAPI listen_port), so the
@@ -1560,12 +1548,16 @@ type dualCarrier struct {
 
 var _ Carrier = (*dualCarrier)(nil)
 
-func newDualCarrier(udp *UDPCarrier, tcp *TCPCarrier) *dualCarrier {
-	return &dualCarrier{
-		udp:   udp,
-		tcp:   tcp,
-		peers: make(map[netip.AddrPort]peerRoute),
+func newDualCarrier(udp *UDPCarrier, stream Carrier) *dualCarrier {
+	d := &dualCarrier{
+		udp:    udp,
+		stream: stream,
+		peers:  make(map[netip.AddrPort]peerRoute),
 	}
+	if t, ok := stream.(*TCPCarrier); ok {
+		d.tcp = t
+	}
+	return d
 }
 
 // Open starts both transports. The UDP port is authoritative: when the TCP
@@ -1575,12 +1567,14 @@ func (d *dualCarrier) Open(port uint16) (uint16, error) {
 	if err != nil {
 		return 0, err
 	}
-	d.tcp.mu.Lock()
-	if d.tcp.cfg.ListenAddr.IsValid() && d.tcp.cfg.ListenAddr.Port() == 0 {
-		d.tcp.cfg.ListenAddr = netip.AddrPortFrom(d.tcp.cfg.ListenAddr.Addr(), actual)
+	if d.tcp != nil {
+		d.tcp.mu.Lock()
+		if d.tcp.cfg.ListenAddr.IsValid() && d.tcp.cfg.ListenAddr.Port() == 0 {
+			d.tcp.cfg.ListenAddr = netip.AddrPortFrom(d.tcp.cfg.ListenAddr.Addr(), actual)
+		}
+		d.tcp.mu.Unlock()
 	}
-	d.tcp.mu.Unlock()
-	if _, err := d.tcp.Open(actual); err != nil {
+	if _, err := d.stream.Open(actual); err != nil {
 		_ = d.udp.Close()
 		return 0, err
 	}
@@ -1593,7 +1587,7 @@ func (d *dualCarrier) Open(port uint16) (uint16, error) {
 	d.wg.Add(2)
 	d.mu.Unlock()
 	go d.pump(d.udp, transportUDP, recv, done)
-	go d.pump(d.tcp, transportTCP, recv, done)
+	go d.pump(d.stream, transportTCP, recv, done)
 	return actual, nil
 }
 
@@ -1651,7 +1645,7 @@ func (d *dualCarrier) Close() error {
 		close(done)
 	}
 	var err error
-	if e := d.tcp.Close(); e != nil {
+	if e := d.stream.Close(); e != nil {
 		err = e
 	}
 	if e := d.udp.Close(); e != nil && err == nil {
@@ -1665,7 +1659,7 @@ func (d *dualCarrier) SetMark(mark uint32) error {
 	if err := d.udp.SetMark(mark); err != nil {
 		return err
 	}
-	return d.tcp.SetMark(mark)
+	return d.stream.SetMark(mark)
 }
 
 func (d *dualCarrier) Receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
@@ -1704,7 +1698,7 @@ func (d *dualCarrier) Receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (
 
 func (d *dualCarrier) SendTo(pkt []byte, addr netip.AddrPort) error {
 	if d.usesTCP(addr) {
-		return d.tcp.SendTo(pkt, addr)
+		return d.stream.SendTo(pkt, addr)
 	}
 	return d.udp.SendTo(pkt, addr)
 }
@@ -1714,7 +1708,7 @@ func (d *dualCarrier) SendTo(pkt []byte, addr netip.AddrPort) error {
 func (d *dualCarrier) SendBatch(pkts [][]byte, addr netip.AddrPort) error {
 	if d.usesTCP(addr) {
 		for _, pkt := range pkts {
-			if err := d.tcp.SendTo(pkt, addr); err != nil {
+			if err := d.stream.SendTo(pkt, addr); err != nil {
 				return err
 			}
 		}
@@ -1769,7 +1763,7 @@ func (d *dualCarrier) Prepare() error  { return d.udp.Prepare() }
 func (d *dualCarrier) Activate() error { return d.udp.Activate() }
 
 func (d *dualCarrier) BatchSize() int {
-	if n := d.tcp.BatchSize(); n > d.udp.BatchSize() {
+	if n := d.stream.BatchSize(); n > d.udp.BatchSize() {
 		return n
 	}
 	return d.udp.BatchSize()

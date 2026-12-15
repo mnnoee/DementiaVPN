@@ -57,7 +57,7 @@ func TestFillPaddingNoFragments(t *testing.T) {
 
 func TestInitPacketGFWPopcountExemption(t *testing.T) {
 	cfg := testBindConfig()
-	cfg.Disguises = []Disguise{quicDisguise{}, stunDisguise{}, dnsDisguise{}, ntpDisguise()}
+	cfg.Disguises = []Disguise{quicDisguise{}, stunDisguise{}, dtlsDisguise{}, dnsDisguise{}, ntpDisguise()}
 	b := NewBind(testSecret(), cfg)
 	keys := b.cache.currentKeys(b.now())
 	for idx := range cfg.Disguises {

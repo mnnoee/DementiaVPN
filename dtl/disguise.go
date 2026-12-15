@@ -100,6 +100,23 @@ func readRandom(r io.Reader, dst []byte) error {
 	return err
 }
 
+// readLowPopcount fills dst with pseudo-random bytes derived by ANDing two
+// independent random bytes: each bit is set with probability 1/4 (mean 2 bits
+// per byte), comfortably below the GFW Ex1 threshold (<= 3.4).
+func readLowPopcount(r io.Reader, dst []byte) error {
+	if len(dst) == 0 {
+		return nil
+	}
+	raw := make([]byte, len(dst))
+	if _, err := io.ReadFull(r, raw); err != nil {
+		return err
+	}
+	for i := range dst {
+		dst[i] = raw[i] & raw[(i+1)%len(raw)]
+	}
+	return nil
+}
+
 // readAlphaNum fills dst with a random lowercase alphanumeric string, as used
 // by protocol fields that must stay printable (communities, hostnames).
 func readAlphaNum(r io.Reader, dst []byte) error {
@@ -354,6 +371,185 @@ func (stunDisguise) BuildProbeReply(probe []byte) []byte {
 	if len(probe) >= 20 {
 		copy(h[8:20], probe[8:20])
 	}
+	return h
+}
+
+// --- DTLS -------------------------------------------------------------------
+
+// DTLS 1.2/1.3 disguise (RFC 6347 / RFC 9147). The first datagram carries a
+// complete DTLS ClientHello record with a low-popcount random field (GFW Ex1);
+// continuation datagrams use a DTLS 1.2 application-data record (0x17 0xfe
+// 0xfd). nDPI recognizes the record layer on any UDP port, so PortModeAny.
+const (
+	dtlsRecordHeaderLen = 13
+	dtlsHandshakeHdrLen = 12
+	dtlsClientHelloLen  = 112 // 13 record + 12 handshake + 87 ClientHello
+	dtlsInitOuterLen    = 125 // ClientHello record + 13-byte AppData record header
+	dtlsDataOuterLen    = 15  // 13-byte record header + 2 random content bytes
+)
+
+type dtlsDisguise struct{}
+
+func (dtlsDisguise) Name() string                       { return "dtls" }
+func (dtlsDisguise) DefaultPortRange() (uint16, uint16) { return 1024, 65535 }
+func (dtlsDisguise) PortMode() PortMode                 { return PortModeAny }
+func (dtlsDisguise) HeaderLen(init bool) int {
+	if init {
+		return dtlsInitOuterLen
+	}
+	return dtlsDataOuterLen
+}
+func (dtlsDisguise) MinSessionInitSize() int { return dtlsInitOuterLen + HeaderSize }
+
+// BuildSessionInit emits a complete DTLS 1.2 ClientHello record (or a DTLS
+// 1.3-capable ClientHello via supported_versions), with valid DTLS record
+// and handshake framing. All bytes fit a low GFW popcount budget.
+func (dtlsDisguise) BuildSessionInit(r io.Reader, total int) ([]byte, error) {
+	if total < dtlsInitOuterLen {
+		return nil, fmt.Errorf("dtl: dtls init %d too short", total)
+	}
+	// Extensions: supported_groups(10), ec_point_formats(11),
+	// signature_algorithms(13), supported_versions(43).
+	var exts []byte
+	// supported_groups: x25519, secp256r1
+	exts = append(exts, 0x00, 0x0a, 0x00, 0x06, 0x00, 0x04, 0x00, 0x1d, 0x00, 0x17)
+	// ec_point_formats: uncompressed
+	exts = append(exts, 0x00, 0x0b, 0x00, 0x02, 0x01, 0x00)
+	// signature_algorithms: ecdsa_secp256r1_sha256, rsa_pss_rsae_sha256,
+	// rsa_pkcs1_sha256
+	exts = append(exts, 0x00, 0x0d, 0x00, 0x08, 0x00, 0x06, 0x04, 0x03, 0x08, 0x04, 0x04, 0x01)
+	// supported_versions: DTLS 1.3 + DTLS 1.2 (RFC 9147).
+	exts = append(exts, 0x00, 0x2b, 0x00, 0x05, 0x04, 0xfe, 0xfc, 0xfe, 0xfd)
+	// Note: keep exact extension total (add 3 bytes if needed below).
+	bodyLen := 2 + 32 + 1 + 1 + 2 + 8 + 1 + 1 + 2 + len(exts)
+	if dtlsClientHelloLen != dtlsRecordHeaderLen+dtlsHandshakeHdrLen+bodyLen {
+		return nil, fmt.Errorf("dtl: internal dtls length mismatch: %d != %d", dtlsClientHelloLen, dtlsRecordHeaderLen+dtlsHandshakeHdrLen+bodyLen)
+	}
+	rec := make([]byte, dtlsClientHelloLen)
+	// Record layer: Handshake, DTLS 1.2 legacy record version.
+	rec[0], rec[1], rec[2] = 0x16, 0xfe, 0xfd
+	// epoch=0, sequence=0
+	blockLen := dtlsHandshakeHdrLen + bodyLen
+	binary.BigEndian.PutUint16(rec[11:13], uint16(blockLen))
+	// Handshake header at offset 13.
+	rec[13] = 0x01 // ClientHello
+	rec[14] = byte(bodyLen >> 16)
+	rec[15] = byte(bodyLen >> 8)
+	rec[16] = byte(bodyLen)
+	// message_seq=0, fragment_offset=0, fragment_length=bodyLen
+	rec[22] = byte(bodyLen >> 16)
+	rec[23] = byte(bodyLen >> 8)
+	rec[24] = byte(bodyLen)
+	off := 25
+	// legacy_version DTLS 1.2; supported_versions advertises 1.3 too.
+	rec[off], rec[off+1] = 0xfe, 0xfd
+	off += 2
+	if err := readLowPopcount(r, rec[off:off+32]); err != nil {
+		return nil, err
+	}
+	off += 32
+	rec[off] = 0 // session_id_len
+	off++
+	rec[off] = 0 // cookie_len (DTLS ClientHello)
+	off++
+	const cipherLen = 8
+	binary.BigEndian.PutUint16(rec[off:off+2], cipherLen)
+	off += 2
+	copy(rec[off:off+8], []byte{0xc0, 0x2f, 0xc0, 0x30, 0xcc, 0xa8, 0xcc, 0xa9})
+	off += 8
+	rec[off] = 1 // compression_methods_len
+	off++
+	rec[off] = 0 // null compression
+	off++
+	binary.BigEndian.PutUint16(rec[off:off+2], uint16(len(exts)))
+	off += 2
+	copy(rec[off:], exts)
+	off += len(exts)
+	if off != dtlsClientHelloLen {
+		return nil, fmt.Errorf("dtl: internal dtls offset %d != %d", off, dtlsClientHelloLen)
+	}
+	// Append a DTLS Application Data record header covering the remaining
+	// packet bytes (DTL header + payload + padding). nDPI validates every
+	// byte of a UDP payload as DTLS records, so this keeps the whole
+	// datagram well-formed and recognized as DTLS on any port.
+	out := make([]byte, dtlsInitOuterLen)
+	copy(out, rec)
+	out[dtlsClientHelloLen] = 0x17
+	out[dtlsClientHelloLen+1], out[dtlsClientHelloLen+2] = 0xfe, 0xfd
+	out[dtlsClientHelloLen+3], out[dtlsClientHelloLen+4] = 0x00, 0x01
+	binary.BigEndian.PutUint16(out[dtlsClientHelloLen+11:dtlsClientHelloLen+13], uint16(total-dtlsInitOuterLen))
+	return out, nil
+}
+
+// WrapData builds a DTLS 1.2 Application Data record header.
+func (dtlsDisguise) WrapData(r io.Reader, total int) ([]byte, error) {
+	if total < dtlsDataOuterLen {
+		return nil, fmt.Errorf("dtl: dtls packet %d too short", total)
+	}
+	h := make([]byte, dtlsDataOuterLen)
+	h[0] = 0x17 // Application Data
+	h[1], h[2] = 0xfe, 0xfd
+	// epoch 1, sequence + 2 content prefix bytes are random
+	h[3], h[4] = 0x00, 0x01
+	if err := readRandom(r, h[5:11]); err != nil {
+		return nil, err
+	}
+	binary.BigEndian.PutUint16(h[11:13], uint16(total-dtlsRecordHeaderLen))
+	if err := readRandom(r, h[13:15]); err != nil {
+		return nil, err
+	}
+	return h, nil
+}
+
+func (dtlsDisguise) UnwrapData(pkt []byte) (int, bool) {
+	if len(pkt) < dtlsRecordHeaderLen {
+		return 0, false
+	}
+	if pkt[0] != 0x16 && pkt[0] != 0x17 && pkt[0] != 0x14 && pkt[0] != 0x15 {
+		return 0, false
+	}
+	if !(pkt[1] == 0xfe && (pkt[2] == 0xff || pkt[2] == 0xfd || pkt[2] == 0xfc)) {
+		return 0, false
+	}
+	ln := int(binary.BigEndian.Uint16(pkt[11:13]))
+	if ln == 0 || ln > len(pkt)-dtlsRecordHeaderLen {
+		return 0, false
+	}
+	if pkt[0] == 0x16 {
+		if len(pkt) < dtlsInitOuterLen {
+			return 0, false
+		}
+		return dtlsInitOuterLen, true
+	}
+	if len(pkt) < dtlsDataOuterLen {
+		return 0, false
+	}
+	return dtlsDataOuterLen, true
+}
+
+// BuildProbeReply returns a valid DTLS HelloVerifyRequest (handshake type 3)
+// with a cookie derived from the probe; a real DTLS server answers an initial
+// ClientHello with exactly this flight.
+func (dtlsDisguise) BuildProbeReply(probe []byte) []byte {
+	body := make([]byte, 2+1+8)
+	body[0], body[1] = 0xfe, 0xfd
+	body[2] = 8
+	copy(body[3:], []byte{0x00, 0x01, 0x02, 0x03, 0x04, 0x05, 0x06, 0x07})
+	if len(probe) >= 8 {
+		copy(body[3:], probe[len(probe)-8:])
+	}
+	blockLen := dtlsHandshakeHdrLen + len(body)
+	h := make([]byte, dtlsRecordHeaderLen+blockLen)
+	h[0], h[1], h[2] = 0x16, 0xfe, 0xfd
+	binary.BigEndian.PutUint16(h[11:13], uint16(blockLen))
+	h[13] = 0x03 // HelloVerifyRequest
+	h[14] = byte((len(body)) >> 16)
+	h[15] = byte((len(body)) >> 8)
+	h[16] = byte(len(body))
+	h[22] = byte((len(body)) >> 16)
+	h[23] = byte((len(body)) >> 8)
+	h[24] = byte(len(body))
+	copy(h[25:], body)
 	return h
 }
 

@@ -176,3 +176,50 @@ profiles_file = "nope.json"`)); err == nil {
 		t.Fatal("missing profiles file accepted")
 	}
 }
+
+func TestBindConfigFromTOMLNginxFirst(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "server-nginx.toml")
+	content := `
+[master]
+secret_hex = "00112233445566778899aabbccddeeff"
+
+[dtl.tcp_fallback]
+enabled = true
+mode = "nginx"
+self_sni = "dementia.home.arpa"
+listen_socket = "unix:/run/dementia-http.sock"
+utls_profiles = ["chrome_120", "firefox_120", "safari_16", "edge_106"]
+utls_spec_file = "spec.json"
+alpn = ["h2", "http/1.1"]
+http_profiles = ["splithttp", "grpc", "poll", "websocket"]
+`
+	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	spec, _ := os.ReadFile("testdata/utls-chrome102.json")
+	if err := os.WriteFile(filepath.Join(dir, "spec.json"), spec, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, cfg, err := LoadBindConfig(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tf := cfg.TCPFallback
+	if !tf.Enabled || tf.Mode != "nginx" || tf.ListenUnix != "/run/dementia-http.sock" {
+		t.Fatalf("unexpected nginx config: %+v", tf)
+	}
+	if len(tf.UTLSProfiles) != 4 || len(tf.HTTPProfiles) != 4 || len(tf.ALPN) != 2 {
+		t.Fatalf("profile config lost: %+v", tf)
+	}
+	if tf.UTLSSpecFile != filepath.Join(dir, "spec.json") {
+		t.Fatalf("spec file not resolved: %q", tf.UTLSSpecFile)
+	}
+	if !streamListenConfigured(tf) {
+		t.Fatal("nginx unix listener not recognized")
+	}
+	b := NewBind([]byte("00112233445566778899aabbccddeeff"), cfg)
+	if _, ok := b.getCarrier().(*dualCarrier); !ok {
+		t.Fatalf("server carrier = %T, want dualCarrier", b.getCarrier())
+	}
+}

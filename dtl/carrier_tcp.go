@@ -31,15 +31,28 @@ import (
 // TCPFallbackConfig is the [dtl.tcp_fallback] section: a TLS 1.3 carrier used
 // when UDP is blocked, with REALITY-style fallback for probes.
 type TCPFallbackConfig struct {
-	Enabled    bool
-	Force      bool
+	Enabled bool
+	Force   bool
+	// Mode selects the stream transport: ""/"standalone" is the classic
+	// direct TLS 1.3 carrier on :443; "nginx" is the Nginx-first HTTP/HTTPS
+	// polymorphic carrier behind a UNIX socket.
+	Mode       string
 	SelfSNI    string
 	ListenAddr netip.AddrPort
+	// ListenUnix is the server-side UNIX socket for nginx mode
+	// (for example "unix:/run/dementia-http.sock" or "/run/dementia-http.sock").
+	ListenUnix string
 	// FallbackAddr is the local decoy TCP endpoint; FallbackUnix is a unix
 	// socket path ("unix:/run/nginx-decoy.sock") and wins when set.
 	FallbackAddr  netip.AddrPort
 	FallbackUnix  string
 	SendQueueSize int
+	// Client uTLS profile zoo and ALPN configuration for the stream carrier.
+	UTLSProfiles []string
+	UTLSSpecFile string
+	ALPN         []string
+	// HTTPProfiles is the Nginx-first polymorphic HTTP profile pool.
+	HTTPProfiles []string
 	// FailbackInterval and FailbackTimeout govern the soft UDP probe that
 	// runs while the client is on the TCP carrier.
 	FailbackInterval time.Duration
@@ -73,6 +86,10 @@ type TCPCarrierConfig struct {
 	DialAddrs []netip.AddrPort
 	// Engine derives the per-epoch ClientHello authentication token.
 	Engine *EpochEngine
+	// Optional client uTLS profile zoo and ALPN override.
+	UTLSProfiles []string
+	UTLSSpecFile string
+	ALPN         []string
 }
 
 const (
@@ -157,6 +174,10 @@ type TCPCarrier struct {
 
 	replayMu sync.Mutex
 	replay   map[[32]byte]time.Time
+
+	utlsProfiles []UTLSProfile
+	utlsZoo      bool
+	utlsIndex    atomic.Uint64
 }
 
 var _ Carrier = (*TCPCarrier)(nil)
@@ -172,6 +193,12 @@ func NewTCPCarrier(cfg TCPCarrierConfig) *TCPCarrier {
 		cfg:    cfg,
 		peers:  make(map[netip.AddrPort]*tcpPeer),
 		replay: make(map[[32]byte]time.Time),
+	}
+	if len(cfg.UTLSProfiles) > 0 || cfg.UTLSSpecFile != "" || len(cfg.ALPN) > 0 {
+		if profiles, err := ParseUTLSProfiles(cfg.UTLSProfiles, cfg.UTLSSpecFile); err == nil && len(profiles) > 0 {
+			c.utlsProfiles = profiles
+			c.utlsZoo = true
+		}
 	}
 	if cert, err := selfSignedCert(cfg.SelfSNI); err == nil {
 		c.tlsServer = &tls.Config{
@@ -599,22 +626,42 @@ func (c *TCPCarrier) dialLocked(addr netip.AddrPort) (*tcpPeer, error) {
 		_ = tc.SetReadBuffer(128 * 1024)
 		_ = tc.SetWriteBuffer(128 * 1024)
 	}
-	// Use HelloChrome_120 instead of HelloChrome_Auto (Chrome 133): Chrome 133's
-	// post-quantum X25519MLKEM768 key_share inflates ClientHello to ~1730 B,
-	// splitting it across two TCP segments and triggering nDPI 6.1's
-	// NDPI_TLS_SUSPICIOUS_EXTENSION ("Invalid extension len", tls.c:2285).
-	// HelloChrome_120 stays ~517 B (single TCP segment) with standard Chrome
-	// TLS 1.3 extensions, all allowlisted by nDPI 6.1.
-	uconn := utls.UClient(raw, &utls.Config{
-		ServerName:         c.cfg.SelfSNI,
-		MinVersion:         tls.VersionTLS13,
-		MaxVersion:         tls.VersionTLS13,
-		InsecureSkipVerify: true,
-		NextProtos:         []string{"h2", "http/1.1"},
-	}, utls.HelloChrome_120)
-	if err := uconn.BuildHandshakeState(); err != nil {
+	// Use HelloChrome_120 by default instead of HelloChrome_Auto (Chrome 133):
+	// Chrome 133's post-quantum X25519MLKEM768 key_share inflates ClientHello
+	// to ~1730 B, splitting it across two TCP segments and triggering nDPI
+	// 6.1's NDPI_TLS_SUSPICIOUS_EXTENSION. When UTLSProfiles/ALPN are set,
+	// apply the configured profile zoo instead.
+	var uconn *utls.UConn
+	var uerr error
+	if c.utlsZoo {
+		prof := c.utlsProfiles[int(c.utlsIndex.Add(1)-1)%len(c.utlsProfiles)]
+		alpn := c.cfg.ALPN
+		if len(alpn) == 0 {
+			alpn = []string{"h2", "http/1.1"}
+		}
+		uconn, uerr = NewUTLSConn(raw, &utls.Config{
+			ServerName:         c.cfg.SelfSNI,
+			MinVersion:         tls.VersionTLS13,
+			MaxVersion:         tls.VersionTLS13,
+			InsecureSkipVerify: true,
+			NextProtos:         alpn,
+		}, prof, alpn)
+		if uerr == nil {
+			uerr = uconn.BuildHandshakeState()
+		}
+	} else {
+		uconn = utls.UClient(raw, &utls.Config{
+			ServerName:         c.cfg.SelfSNI,
+			MinVersion:         tls.VersionTLS13,
+			MaxVersion:         tls.VersionTLS13,
+			InsecureSkipVerify: true,
+			NextProtos:         []string{"h2", "http/1.1"},
+		}, utls.HelloChrome_120)
+		uerr = uconn.BuildHandshakeState()
+	}
+	if uerr != nil {
 		raw.Close()
-		return nil, err
+		return nil, uerr
 	}
 	hello := uconn.HandshakeState.Hello
 	sid := make([]byte, 32)

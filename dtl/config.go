@@ -57,16 +57,22 @@ type FileConfig struct {
 		MaxTTLSec      int    `json:"max_ttl_sec"`
 	} `json:"ephemeral"`
 	TCPFallback struct {
-		Enabled            bool   `json:"enabled"`
-		Force              bool   `json:"force"`
-		SelfSNI            string `json:"self_sni"`
-		ListenAddr         string `json:"listen_addr"`
-		RemoteAddr         string `json:"remote_addr"`
-		FallbackAddr       string `json:"fallback_addr"`
-		SendQueueSize      int    `json:"send_queue_size"`
-		FailbackIntervalMS int    `json:"failback_interval_ms"`
-		FailbackTimeoutMS  int    `json:"failback_timeout_ms"`
-		IdleTimeoutMS      int    `json:"idle_timeout_ms"`
+		Enabled            bool     `json:"enabled"`
+		Force              bool     `json:"force"`
+		Mode               string   `json:"mode"`
+		SelfSNI            string   `json:"self_sni"`
+		ListenAddr         string   `json:"listen_addr"`
+		ListenSocket       string   `json:"listen_socket"`
+		RemoteAddr         string   `json:"remote_addr"`
+		FallbackAddr       string   `json:"fallback_addr"`
+		SendQueueSize      int      `json:"send_queue_size"`
+		UTLSProfiles       []string `json:"utls_profiles"`
+		UTLSSpecFile       string   `json:"utls_spec_file"`
+		ALPN               []string `json:"alpn"`
+		HTTPProfiles       []string `json:"http_profiles"`
+		FailbackIntervalMS int      `json:"failback_interval_ms"`
+		FailbackTimeoutMS  int      `json:"failback_timeout_ms"`
+		IdleTimeoutMS      int      `json:"idle_timeout_ms"`
 	} `json:"tcp_fallback"`
 	MultiIP struct {
 		Enabled bool     `json:"enabled"`
@@ -140,11 +146,35 @@ func BindConfigFromFile(path string) ([]byte, BindConfig, error) {
 		}
 	}
 	tf := fc.TCPFallback
+	mode := strings.ToLower(strings.TrimSpace(tf.Mode))
+	if mode == "http" {
+		mode = "nginx"
+	}
+	if mode == "" {
+		mode = "standalone"
+	}
+	listenUnix := strings.TrimPrefix(strings.TrimSpace(tf.ListenSocket), "unix:")
+	specFile := strings.TrimSpace(tf.UTLSSpecFile)
+	if len(tf.UTLSProfiles) > 0 || specFile != "" {
+		if _, err := ParseUTLSProfiles(tf.UTLSProfiles, specFile); err != nil {
+			return nil, BindConfig{}, err
+		}
+	}
+	alpn := append([]string(nil), tf.ALPN...)
+	if len(alpn) == 0 {
+		alpn = []string{"h2", "http/1.1"}
+	}
 	cfg.TCPFallback = TCPFallbackConfig{
 		Enabled:          tf.Enabled,
 		Force:            tf.Force,
+		Mode:             mode,
 		SelfSNI:          tf.SelfSNI,
+		ListenUnix:       listenUnix,
 		SendQueueSize:    tf.SendQueueSize,
+		UTLSProfiles:     append([]string(nil), tf.UTLSProfiles...),
+		UTLSSpecFile:     specFile,
+		ALPN:             alpn,
+		HTTPProfiles:     append([]string(nil), tf.HTTPProfiles...),
 		FailbackInterval: time.Duration(tf.FailbackIntervalMS) * time.Millisecond,
 		FailbackTimeout:  time.Duration(tf.FailbackTimeoutMS) * time.Millisecond,
 		IdleTimeout:      time.Duration(tf.IdleTimeoutMS) * time.Millisecond,
@@ -187,7 +217,7 @@ func BindConfigFromFile(path string) ([]byte, BindConfig, error) {
 		if err := m.validate(); err != nil {
 			return nil, BindConfig{}, err
 		}
-		m.normalize(cfg.TCPFallback.ListenAddr.IsValid())
+		m.normalize(streamListenConfigured(cfg.TCPFallback))
 		cfg.MultiIP = m
 	}
 	return secret, cfg, nil

@@ -73,16 +73,22 @@ type TomlConfig struct {
 			NTSServers      []string `toml:"nts_servers"`
 		} `toml:"vrtc"`
 		TCPFallback struct {
-			Enabled          bool   `toml:"enabled"`
-			Force            bool   `toml:"force"`
-			SelfSNI          string `toml:"self_sni"`
-			ListenAddr       string `toml:"listen_addr"`
-			RemoteAddr       string `toml:"remote_addr"`
-			FallbackAddr     string `toml:"fallback_addr"`
-			SendQueueSize    int    `toml:"send_queue_size"`
-			FailbackInterval string `toml:"failback_interval"`
-			FailbackTimeout  string `toml:"failback_timeout"`
-			IdleTimeout      string `toml:"idle_timeout"`
+			Enabled          bool     `toml:"enabled"`
+			Force            bool     `toml:"force"`
+			Mode             string   `toml:"mode"`
+			SelfSNI          string   `toml:"self_sni"`
+			ListenAddr       string   `toml:"listen_addr"`
+			ListenSocket     string   `toml:"listen_socket"`
+			RemoteAddr       string   `toml:"remote_addr"`
+			FallbackAddr     string   `toml:"fallback_addr"`
+			SendQueueSize    int      `toml:"send_queue_size"`
+			UTLSProfiles     []string `toml:"utls_profiles"`
+			UTLSSpecFile     string   `toml:"utls_spec_file"`
+			ALPN             []string `toml:"alpn"`
+			HTTPProfiles     []string `toml:"http_profiles"`
+			FailbackInterval string   `toml:"failback_interval"`
+			FailbackTimeout  string   `toml:"failback_timeout"`
+			IdleTimeout      string   `toml:"idle_timeout"`
 		} `toml:"tcp_fallback"`
 		MultiIP struct {
 			Enabled bool     `toml:"enabled"`
@@ -257,11 +263,56 @@ func BindConfigFromTOML(path string) ([]byte, BindConfig, error) {
 	}
 
 	tf := tc.DTL.TCPFallback
+	mode := strings.ToLower(strings.TrimSpace(tf.Mode))
+	switch mode {
+	case "", "standalone":
+		mode = "standalone"
+	case "nginx", "http":
+		mode = "nginx"
+	default:
+		return nil, BindConfig{}, fmt.Errorf("dtl: tcp_fallback.mode must be standalone or nginx")
+	}
+	listenUnix := strings.TrimSpace(tf.ListenSocket)
+	listenUnix = strings.TrimPrefix(listenUnix, "unix:")
+	specFile := strings.TrimSpace(tf.UTLSSpecFile)
+	if specFile != "" && !filepath.IsAbs(specFile) {
+		specFile = filepath.Join(filepath.Dir(path), specFile)
+	}
+	if len(tf.UTLSProfiles) > 0 || specFile != "" {
+		if _, err := ParseUTLSProfiles(tf.UTLSProfiles, specFile); err != nil {
+			return nil, BindConfig{}, err
+		}
+	}
+	alpn := append([]string(nil), tf.ALPN...)
+	if len(alpn) == 0 {
+		alpn = []string{"h2", "http/1.1"}
+	}
+	if len(tf.HTTPProfiles) > 0 {
+		validProfiles := map[string]bool{"splithttp": true, "grpc": true, "poll": true, "websocket": true}
+		for _, p := range tf.HTTPProfiles {
+			p = strings.ToLower(strings.TrimSpace(p))
+			if !validProfiles[p] {
+				return nil, BindConfig{}, fmt.Errorf("dtl: tcp_fallback.http_profiles: unknown profile %q", p)
+			}
+		}
+	}
 	cfg.TCPFallback = TCPFallbackConfig{
 		Enabled:       tf.Enabled,
 		Force:         tf.Force,
+		Mode:          mode,
 		SelfSNI:       tf.SelfSNI,
+		ListenUnix:    listenUnix,
 		SendQueueSize: tf.SendQueueSize,
+		UTLSProfiles:  append([]string(nil), tf.UTLSProfiles...),
+		UTLSSpecFile:  specFile,
+		ALPN:          alpn,
+		HTTPProfiles:  append([]string(nil), tf.HTTPProfiles...),
+	}
+	if mode == "nginx" && tf.Enabled && tf.SelfSNI == "" {
+		return nil, BindConfig{}, fmt.Errorf("dtl: tcp_fallback.self_sni required in nginx mode")
+	}
+	if mode == "nginx" && tf.Enabled && listenUnix == "" && tf.RemoteAddr == "" && len(tc.DTL.MultiIP.TCPIn) == 0 && len(tc.DTL.MultiIP.Pool) == 0 {
+		return nil, BindConfig{}, fmt.Errorf("dtl: tcp_fallback nginx mode needs listen_socket (server) or remote_addr/tcp_in (client)")
 	}
 	if cfg.TCPFallback.FailbackInterval, err = parseDurationField("failback_interval", tf.FailbackInterval); err != nil {
 		return nil, BindConfig{}, err
@@ -320,7 +371,7 @@ func BindConfigFromTOML(path string) ([]byte, BindConfig, error) {
 		if err := m.validate(); err != nil {
 			return nil, BindConfig{}, err
 		}
-		m.normalize(cfg.TCPFallback.ListenAddr.IsValid())
+		m.normalize(streamListenConfigured(cfg.TCPFallback))
 		cfg.MultiIP = m
 	}
 
