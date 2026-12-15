@@ -182,6 +182,13 @@ type Bind struct {
 	// sendBatchPool reuses the per-Send batch slice (up to IdealBatchSize).
 	sendBatchPool sync.Pool
 
+	// NTS bootstrap state (VirtualClock correction, no system clock change).
+	ntsMu     sync.Mutex
+	ntsDone   bool
+	ntsErr    error
+	ntsOffset atomic.Int64
+	ntsServer string
+
 	replayMu sync.Mutex
 	replay   map[replayKey]*replay.Filter
 }
@@ -581,6 +588,9 @@ func (b *Bind) newUDPCarrier() *UDPCarrier {
 
 // Open binds the carrier on port (zero picks an ephemeral port).
 func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
+	if b.cfg.VRTC.Enabled && b.cfg.VRTC.NTSBootstrap {
+		_ = b.BootstrapNTS()
+	}
 	actual, err := b.getCarrier().Open(port)
 	if err != nil {
 		return nil, 0, err

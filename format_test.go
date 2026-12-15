@@ -23,8 +23,8 @@ func TestFormatting(t *testing.T) {
 			return nil
 		}
 		if d.IsDir() {
-			// Third-party reference sources (temp/refs) are not ours to format.
-			if path == filepath.Join("temp", "refs") {
+			// Third-party reference sources under temp/ are not ours to format.
+			if path == "temp" {
 				return filepath.SkipDir
 			}
 			return nil

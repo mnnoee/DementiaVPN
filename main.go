@@ -281,7 +281,20 @@ func main() {
 				os.Exit(ExitSetupFailed)
 			}
 		}
-		bind = dtl.NewBind(secret, cfg)
+		db := dtl.NewBind(secret, cfg)
+		if off := os.Getenv("DEMENTIA_TEST_VRTC_OFFSET"); off != "" {
+			if d, err := time.ParseDuration(off); err == nil {
+				db.AddClockDrift(d)
+			}
+		}
+		if cfg.VRTC.Enabled && cfg.VRTC.NTSBootstrap {
+			if err := db.BootstrapNTS(); err != nil {
+				logger.Errorf("NTS bootstrap failed: %v", err)
+			} else if off := db.NTSOffset(); off != 0 {
+				logger.Verbosef("NTS bootstrap: server=%s offset=%s", db.NTSServer(), off)
+			}
+		}
+		bind = db
 		ephemeralCfg = cfg.Ephemeral
 	}
 
