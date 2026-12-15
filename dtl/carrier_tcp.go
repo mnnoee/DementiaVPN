@@ -60,6 +60,10 @@ type TCPFallbackConfig struct {
 	PathEvents    string
 	PathUpload    string
 	PathWS        string
+	// SessionLifetimeMin/Max enable natural per-connection rotation for the
+	// Nginx-first HTTP carrier (lognormal lifetime in [min,max]).
+	SessionLifetimeMin time.Duration
+	SessionLifetimeMax time.Duration
 	// FailbackInterval and FailbackTimeout govern the soft UDP probe that
 	// runs while the client is on the TCP carrier.
 	FailbackInterval time.Duration
@@ -716,13 +720,13 @@ func newPeerRNG() *mrand.Rand {
 // flushDelay returns a randomized small-batch flush delay (1-6 ms) so record
 // boundaries do not form a fixed periodic signature.
 func (p *tcpPeer) flushDelay() time.Duration {
-	return time.Duration(1+p.rng.Intn(6)) * time.Millisecond
+	return sampleLognormalDuration(p.rng, 300*time.Microsecond, 8*time.Millisecond)
 }
 
-// coalesceTarget returns a randomized plaintext coalescing target (2-14 KiB)
-// per flush epoch, matching the variable HTTP/2 DATA burst sizes of real TLS.
+// coalesceTarget returns a heavy-tailed plaintext coalescing target
+// (256 B - 16 KiB) per flush epoch, matching variable HTTP/2 DATA burst sizes.
 func (p *tcpPeer) coalesceTarget() int {
-	return 2048 + p.rng.Intn(12*1024)
+	return sampleLognormalInt(p.rng, 256, 16*1024)
 }
 
 func (c *TCPCarrier) startPeer(p *tcpPeer) {

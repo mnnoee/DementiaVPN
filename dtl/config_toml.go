@@ -73,28 +73,30 @@ type TomlConfig struct {
 			NTSServers      []string `toml:"nts_servers"`
 		} `toml:"vrtc"`
 		TCPFallback struct {
-			Enabled          bool     `toml:"enabled"`
-			Force            bool     `toml:"force"`
-			Mode             string   `toml:"mode"`
-			SelfSNI          string   `toml:"self_sni"`
-			ListenAddr       string   `toml:"listen_addr"`
-			ListenSocket     string   `toml:"listen_socket"`
-			RemoteAddr       string   `toml:"remote_addr"`
-			FallbackAddr     string   `toml:"fallback_addr"`
-			SendQueueSize    int      `toml:"send_queue_size"`
-			UTLSProfiles     []string `toml:"utls_profiles"`
-			UTLSSpecFile     string   `toml:"utls_spec_file"`
-			ALPN             []string `toml:"alpn"`
-			HTTPProfiles     []string `toml:"http_profiles"`
-			CookieSession    string   `toml:"cookie_session"`
-			CookieAuth       string   `toml:"cookie_auth"`
-			PathStream       string   `toml:"path_stream"`
-			PathEvents       string   `toml:"path_events"`
-			PathUpload       string   `toml:"path_upload"`
-			PathWS           string   `toml:"path_ws"`
-			FailbackInterval string   `toml:"failback_interval"`
-			FailbackTimeout  string   `toml:"failback_timeout"`
-			IdleTimeout      string   `toml:"idle_timeout"`
+			Enabled            bool     `toml:"enabled"`
+			Force              bool     `toml:"force"`
+			Mode               string   `toml:"mode"`
+			SelfSNI            string   `toml:"self_sni"`
+			ListenAddr         string   `toml:"listen_addr"`
+			ListenSocket       string   `toml:"listen_socket"`
+			RemoteAddr         string   `toml:"remote_addr"`
+			FallbackAddr       string   `toml:"fallback_addr"`
+			SendQueueSize      int      `toml:"send_queue_size"`
+			UTLSProfiles       []string `toml:"utls_profiles"`
+			UTLSSpecFile       string   `toml:"utls_spec_file"`
+			ALPN               []string `toml:"alpn"`
+			HTTPProfiles       []string `toml:"http_profiles"`
+			CookieSession      string   `toml:"cookie_session"`
+			CookieAuth         string   `toml:"cookie_auth"`
+			PathStream         string   `toml:"path_stream"`
+			PathEvents         string   `toml:"path_events"`
+			PathUpload         string   `toml:"path_upload"`
+			PathWS             string   `toml:"path_ws"`
+			SessionLifetimeMin string   `toml:"session_lifetime_min"`
+			SessionLifetimeMax string   `toml:"session_lifetime_max"`
+			FailbackInterval   string   `toml:"failback_interval"`
+			FailbackTimeout    string   `toml:"failback_timeout"`
+			IdleTimeout        string   `toml:"idle_timeout"`
 		} `toml:"tcp_fallback"`
 		MultiIP struct {
 			Enabled bool     `toml:"enabled"`
@@ -319,6 +321,12 @@ func BindConfigFromTOML(path string) ([]byte, BindConfig, error) {
 		PathEvents:    strings.TrimSpace(tf.PathEvents),
 		PathUpload:    strings.TrimSpace(tf.PathUpload),
 		PathWS:        strings.TrimSpace(tf.PathWS),
+	}
+	if cfg.TCPFallback.SessionLifetimeMin, err = parseDurationField("session_lifetime_min", tf.SessionLifetimeMin); err != nil {
+		return nil, BindConfig{}, err
+	}
+	if cfg.TCPFallback.SessionLifetimeMax, err = parseDurationField("session_lifetime_max", tf.SessionLifetimeMax); err != nil {
+		return nil, BindConfig{}, err
 	}
 	if mode == "nginx" && tf.Enabled && tf.SelfSNI == "" {
 		return nil, BindConfig{}, fmt.Errorf("dtl: tcp_fallback.self_sni required in nginx mode")

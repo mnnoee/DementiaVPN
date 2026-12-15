@@ -110,6 +110,13 @@ type volumeShaper struct {
 	phaseActive   bool
 	phaseUntil    time.Time
 	envelopeScale float64
+
+	// Burst+pause state for empirical benign profiles: mimic a QUIC
+	// congestion-window burst followed by a short DRX/ACK pause instead of a
+	// flat per-packet rate limiter.
+	burstInit bool
+	burstLeft int
+	lastCall  time.Time
 }
 
 func newVolumeShaper() *volumeShaper {
@@ -136,11 +143,10 @@ func (s *volumeShaper) Delay(prof *TrafficProfile, now time.Time) time.Duration 
 	}
 	// Profiles generated from empirical benign captures contain inter-flow
 	// user gaps (tens of ms) in their IAT quantiles; per-packet sleeps from
-	// those values collapse an active WireGuard data/ACK burst. The
-	// histogram-derived profiles are paced by the burst+pause envelope
-	// (Cycle 2), not by a fixed per-packet sleep.
+	// those values collapse an active WireGuard data/ACK burst. Use a
+	// burst+pause envelope instead (QUIC cwnd-like bursts with short pauses).
 	if len(prof.SizeHistogram) > 0 {
-		return 0
+		return s.burstPauseDelay(now)
 	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -191,6 +197,56 @@ func (s *volumeShaper) Delay(prof *TrafficProfile, now time.Time) time.Duration 
 		wait = shaperMaxWait
 	}
 	return wait
+}
+
+// sampleBurstLen draws a lognormal burst length (packets) clamped to 3..48.
+func (s *volumeShaper) sampleBurstLen() int {
+	v := math.Exp(math.Log(10.0) + 0.5*s.rng.NormFloat64())
+	if v < 3 {
+		return 3
+	}
+	if v > 48 {
+		return 48
+	}
+	return int(v)
+}
+
+// samplePause draws a lognormal pause clamped to 0.3..15 ms so a 20 ms RTP
+// stream keeps max gap well below 50 ms.
+func (s *volumeShaper) samplePause() time.Duration {
+	ms := math.Exp(math.Log(1.5) + 0.9*s.rng.NormFloat64())
+	if ms < 0.3 {
+		ms = 0.3
+	}
+	if ms > 15.0 {
+		ms = 15.0
+	}
+	return time.Duration(ms * float64(time.Millisecond))
+}
+
+func (s *volumeShaper) burstPauseDelay(now time.Time) time.Duration {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if !s.burstInit {
+		s.burstInit = true
+		s.burstLeft = s.sampleBurstLen() - 1
+		s.lastCall = now
+		return 0
+	}
+	// Sparse/interactive traffic (>=15 ms since the previous packet) is not
+	// paused; its natural cadence already provides the envelope.
+	if !s.lastCall.IsZero() && now.Sub(s.lastCall) > 15*time.Millisecond {
+		s.lastCall = now
+		s.burstLeft = s.sampleBurstLen() - 1
+		return 0
+	}
+	s.lastCall = now
+	if s.burstLeft > 0 {
+		s.burstLeft--
+		return 0
+	}
+	s.burstLeft = s.sampleBurstLen() - 1
+	return s.samplePause()
 }
 
 // sampleIATMS draws a continuous IAT sample in milliseconds by linearly

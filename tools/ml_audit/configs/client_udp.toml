@@ -10,8 +10,8 @@ stall_timeout_ms = 100
 stall_bytes = 1024
 
 [dtl.epoch]
-min_duration_sec = 5
-max_duration_sec = 6
+min_duration_sec = 30
+max_duration_sec = 90
 
 [dtl.hopping]
 enabled = true
@@ -19,10 +19,10 @@ base_port = 20000
 port_span = 30000
 mode = "hybrid"
 adaptive = true
-bytes_min = 262144
-bytes_max = 2097152
-interval_min = "15s"
-interval_max = "60s"
+bytes_min = 131072
+bytes_max = 4194304
+interval_min = "1s"
+interval_max = "90s"
 quota_bytes_min = 8192
 quota_bytes_max = 11264
 quota_trigger_min = 12288

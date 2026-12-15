@@ -58,28 +58,30 @@ type FileConfig struct {
 		MaxTTLSec      int    `json:"max_ttl_sec"`
 	} `json:"ephemeral"`
 	TCPFallback struct {
-		Enabled            bool     `json:"enabled"`
-		Force              bool     `json:"force"`
-		Mode               string   `json:"mode"`
-		SelfSNI            string   `json:"self_sni"`
-		ListenAddr         string   `json:"listen_addr"`
-		ListenSocket       string   `json:"listen_socket"`
-		RemoteAddr         string   `json:"remote_addr"`
-		FallbackAddr       string   `json:"fallback_addr"`
-		SendQueueSize      int      `json:"send_queue_size"`
-		UTLSProfiles       []string `json:"utls_profiles"`
-		UTLSSpecFile       string   `json:"utls_spec_file"`
-		ALPN               []string `json:"alpn"`
-		HTTPProfiles       []string `json:"http_profiles"`
-		CookieSession      string   `json:"cookie_session"`
-		CookieAuth         string   `json:"cookie_auth"`
-		PathStream         string   `json:"path_stream"`
-		PathEvents         string   `json:"path_events"`
-		PathUpload         string   `json:"path_upload"`
-		PathWS             string   `json:"path_ws"`
-		FailbackIntervalMS int      `json:"failback_interval_ms"`
-		FailbackTimeoutMS  int      `json:"failback_timeout_ms"`
-		IdleTimeoutMS      int      `json:"idle_timeout_ms"`
+		Enabled              bool     `json:"enabled"`
+		Force                bool     `json:"force"`
+		Mode                 string   `json:"mode"`
+		SelfSNI              string   `json:"self_sni"`
+		ListenAddr           string   `json:"listen_addr"`
+		ListenSocket         string   `json:"listen_socket"`
+		RemoteAddr           string   `json:"remote_addr"`
+		FallbackAddr         string   `json:"fallback_addr"`
+		SendQueueSize        int      `json:"send_queue_size"`
+		UTLSProfiles         []string `json:"utls_profiles"`
+		UTLSSpecFile         string   `json:"utls_spec_file"`
+		ALPN                 []string `json:"alpn"`
+		HTTPProfiles         []string `json:"http_profiles"`
+		CookieSession        string   `json:"cookie_session"`
+		CookieAuth           string   `json:"cookie_auth"`
+		PathStream           string   `json:"path_stream"`
+		PathEvents           string   `json:"path_events"`
+		PathUpload           string   `json:"path_upload"`
+		PathWS               string   `json:"path_ws"`
+		SessionLifetimeMinMS int      `json:"session_lifetime_min_ms"`
+		SessionLifetimeMaxMS int      `json:"session_lifetime_max_ms"`
+		FailbackIntervalMS   int      `json:"failback_interval_ms"`
+		FailbackTimeoutMS    int      `json:"failback_timeout_ms"`
+		IdleTimeoutMS        int      `json:"idle_timeout_ms"`
 	} `json:"tcp_fallback"`
 	MultiIP struct {
 		Enabled bool     `json:"enabled"`
@@ -172,25 +174,27 @@ func BindConfigFromFile(path string) ([]byte, BindConfig, error) {
 		alpn = []string{"h2", "http/1.1"}
 	}
 	cfg.TCPFallback = TCPFallbackConfig{
-		Enabled:          tf.Enabled,
-		Force:            tf.Force,
-		Mode:             mode,
-		SelfSNI:          tf.SelfSNI,
-		ListenUnix:       listenUnix,
-		SendQueueSize:    tf.SendQueueSize,
-		UTLSProfiles:     append([]string(nil), tf.UTLSProfiles...),
-		UTLSSpecFile:     specFile,
-		ALPN:             alpn,
-		HTTPProfiles:     append([]string(nil), tf.HTTPProfiles...),
-		CookieSession:    strings.TrimSpace(tf.CookieSession),
-		CookieAuth:       strings.TrimSpace(tf.CookieAuth),
-		PathStream:       strings.TrimSpace(tf.PathStream),
-		PathEvents:       strings.TrimSpace(tf.PathEvents),
-		PathUpload:       strings.TrimSpace(tf.PathUpload),
-		PathWS:           strings.TrimSpace(tf.PathWS),
-		FailbackInterval: time.Duration(tf.FailbackIntervalMS) * time.Millisecond,
-		FailbackTimeout:  time.Duration(tf.FailbackTimeoutMS) * time.Millisecond,
-		IdleTimeout:      time.Duration(tf.IdleTimeoutMS) * time.Millisecond,
+		Enabled:            tf.Enabled,
+		Force:              tf.Force,
+		Mode:               mode,
+		SelfSNI:            tf.SelfSNI,
+		ListenUnix:         listenUnix,
+		SendQueueSize:      tf.SendQueueSize,
+		UTLSProfiles:       append([]string(nil), tf.UTLSProfiles...),
+		UTLSSpecFile:       specFile,
+		ALPN:               alpn,
+		HTTPProfiles:       append([]string(nil), tf.HTTPProfiles...),
+		CookieSession:      strings.TrimSpace(tf.CookieSession),
+		CookieAuth:         strings.TrimSpace(tf.CookieAuth),
+		PathStream:         strings.TrimSpace(tf.PathStream),
+		PathEvents:         strings.TrimSpace(tf.PathEvents),
+		PathUpload:         strings.TrimSpace(tf.PathUpload),
+		PathWS:             strings.TrimSpace(tf.PathWS),
+		SessionLifetimeMin: time.Duration(tf.SessionLifetimeMinMS) * time.Millisecond,
+		SessionLifetimeMax: time.Duration(tf.SessionLifetimeMaxMS) * time.Millisecond,
+		FailbackInterval:   time.Duration(tf.FailbackIntervalMS) * time.Millisecond,
+		FailbackTimeout:    time.Duration(tf.FailbackTimeoutMS) * time.Millisecond,
+		IdleTimeout:        time.Duration(tf.IdleTimeoutMS) * time.Millisecond,
 	}
 	if tf.ListenAddr != "" {
 		if ap, err := netip.ParseAddrPort(tf.ListenAddr); err == nil {

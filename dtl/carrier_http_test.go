@@ -488,3 +488,67 @@ func TestHTTPCarrierCustomCookiesAndPathsRoundTrip(t *testing.T) {
 		t.Fatalf("old path status = %d, want 404", resp.StatusCode)
 	}
 }
+
+func TestHTTPSessionLifetimeAndChunkDistribution(t *testing.T) {
+	engine := newTCPEngine()
+	sock := filepath.Join(t.TempDir(), "dementia-http.sock")
+	srv := NewHTTPCarrier(HTTPCarrierConfig{
+		Role: "server", SelfSNI: "vpn.test.lab", ListenUnix: sock, Engine: engine,
+		Profiles: []string{"splithttp"},
+	})
+	if _, err := srv.Open(0); err != nil {
+		t.Fatal(err)
+	}
+	front, stopFront := newTestHTTPFront(t, sock)
+	cli := NewHTTPCarrier(HTTPCarrierConfig{
+		Role: "client", SelfSNI: "vpn.test.lab", DialAddr: front, Engine: engine,
+		Profiles: []string{"splithttp"}, UTLSProfiles: []string{"chrome_120"},
+		SessionLifetimeMin: 20 * time.Millisecond,
+		SessionLifetimeMax: 300 * time.Millisecond,
+	})
+	if _, err := cli.Open(0); err != nil {
+		stopFront()
+		_ = srv.Close()
+		t.Fatal(err)
+	}
+	defer func() { _ = cli.Close(); stopFront(); _ = srv.Close() }()
+	p := &httpClientPeer{carrier: cli, rng: newPeerRNG()}
+	short, long := 0, 0
+	for i := 0; i < 200; i++ {
+		life := p.sampleLifetime()
+		if life < 20*time.Millisecond || life > 300*time.Millisecond {
+			t.Fatalf("lifetime %v out of range", life)
+		}
+		if life < 60*time.Millisecond {
+			short++
+		}
+		if life > 180*time.Millisecond {
+			long++
+		}
+	}
+	if short == 0 || long == 0 {
+		t.Fatalf("lifetime not heavy-tailed: short=%d long=%d", short, long)
+	}
+	for i := 0; i < 200; i++ {
+		ct := p.coalesceTarget()
+		if ct < 256 || ct > 16*1024 {
+			t.Fatalf("coalesce target %d out of range", ct)
+		}
+		fd := p.flushDelay()
+		if fd < 300*time.Microsecond || fd > 8*time.Millisecond {
+			t.Fatalf("flush delay %v out of range", fd)
+		}
+	}
+	// The carrier still exchanges data with lifetime rotation enabled.
+	logical := netip.MustParseAddrPort("203.0.113.10:443")
+	for i := 0; i < 3; i++ {
+		msg := []byte(fmt.Sprintf("life-%d", i))
+		if err := cli.SendTo(msg, logical); err != nil {
+			t.Fatal(err)
+		}
+		got, _ := recvHTTP(t, srv, 8*time.Second)
+		if string(got) != string(msg) {
+			t.Fatalf("got %q want %q", got, msg)
+		}
+	}
+}

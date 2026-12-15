@@ -887,11 +887,10 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 		if err != nil {
 			return err
 		}
-		if b.shaper != nil && len(buf) < 512 {
-			// Soft envelope pacing applies to small interactive packets only;
-			// bulk data packets follow the congestion window burst (sleeping
-			// per 1.3 KB packet caps throughput and creates an artificial
-			// timer-resolution IAT signature).
+		if b.shaper != nil && !b.usingTCP() {
+			// Soft burst+pause envelope (empirical profiles) or per-packet
+			// VAD pacing (custom profiles used by unit tests). The TCP/HTTP
+			// carrier has its own chunk pacing and must not be delayed here.
 			if delay := b.shaper.Delay(b.activeTrafficProfileFor(len(buf)), time.Now()); delay > 0 {
 				// Preserve soft pacing: send the already-sealed batch first,
 				// then sleep before enqueueing this packet.

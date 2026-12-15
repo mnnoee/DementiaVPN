@@ -9,8 +9,8 @@ stall_timeout_ms = 100
 stall_bytes = 1024
 
 [dtl.epoch]
-min_duration_sec = 5
-max_duration_sec = 6
+min_duration_sec = 30
+max_duration_sec = 90
 
 [dtl.hopping]
 enabled = false

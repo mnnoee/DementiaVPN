@@ -4,6 +4,8 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"fmt"
+	"math"
+	mrand "math/rand"
 	"strconv"
 	"strings"
 	"sync"
@@ -149,6 +151,9 @@ type HoppingSchedule struct {
 	QuotaTriggerMin   int
 	QuotaTriggerMax   int
 	QuotaRecoverAfter int
+	// HeavyTail samples normal-mode budgets/durations from a truncated
+	// lognormal distribution instead of a uniform range.
+	HeavyTail bool
 }
 
 // adaptiveHoppingDefaults fills the quota-side parameters of an adaptive
@@ -278,18 +283,28 @@ func (p *rotationPlanner) reset(now time.Time, bytes int) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	s := p.sched
-	var rnd [4]byte
+	var rnd [8]byte
 	_, _ = rand.Read(rnd[:])
-	v := binary.BigEndian.Uint32(rnd[:])
+	seed := int64(binary.BigEndian.Uint64(rnd[:]))
+	rng := mrand.New(mrand.NewSource(seed))
+	v := uint32(seed)
 	pickDur := func(lo, hi time.Duration) time.Duration {
 		if hi <= lo {
 			return lo
+		}
+		if s.HeavyTail {
+			// Truncated lognormal: P10=lo, P90=hi, so short flows stay
+			// frequent while a long tail reaches the upper bound.
+			return sampleLognormalDuration(rng, lo, hi)
 		}
 		return lo + time.Duration(uint64(v)%uint64(hi-lo+1))
 	}
 	pickInt := func(lo, hi int) int {
 		if hi <= lo {
 			return lo
+		}
+		if s.HeavyTail {
+			return sampleLognormalInt(rng, lo, hi)
 		}
 		return lo + int(v%uint32(hi-lo+1))
 	}
@@ -303,6 +318,48 @@ func (p *rotationPlanner) reset(now time.Time, bytes int) {
 	case HoppingBytes, HoppingHybrid:
 		p.nextBytes = bytes + pickInt(s.BytesMin, s.BytesMax)
 	}
+}
+
+// sampleLognormalInt draws a truncated lognormal value in [lo, hi] whose
+// P10/P90 match lo/hi. It is heavy-tailed toward the upper end while keeping
+// a large fraction of short flows.
+func sampleLognormalInt(rng *mrand.Rand, lo, hi int) int {
+	if lo <= 0 {
+		lo = 1
+	}
+	if hi <= lo {
+		return lo
+	}
+	logLo := math.Log(float64(lo))
+	logHi := math.Log(float64(hi))
+	mu := (logLo + logHi) / 2
+	sigma := (logHi - logLo) / (2 * 1.2815515655446004)
+	v := math.Exp(mu + sigma*rng.NormFloat64())
+	if v < float64(lo) {
+		return lo
+	}
+	if v > float64(hi) {
+		return hi
+	}
+	return int(v)
+}
+
+func sampleLognormalDuration(rng *mrand.Rand, lo, hi time.Duration) time.Duration {
+	if hi <= lo {
+		return lo
+	}
+	logLo := math.Log(float64(lo))
+	logHi := math.Log(float64(hi))
+	mu := (logLo + logHi) / 2
+	sigma := (logHi - logLo) / (2 * 1.2815515655446004)
+	v := math.Exp(mu + sigma*rng.NormFloat64())
+	if v < float64(lo) {
+		return lo
+	}
+	if v > float64(hi) {
+		return hi
+	}
+	return time.Duration(v)
 }
 
 // due reports whether a rotation should happen now.

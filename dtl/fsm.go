@@ -166,6 +166,10 @@ func (b *Bind) adaptiveScheduleLocked(a *adaptiveHoppingState) HoppingSchedule {
 	s := b.cfg.Hopping
 	lo, hi := adaptiveLevelBudgets(s, a.quota, a.level)
 	s.BytesMin, s.BytesMax = lo, hi
+	// Normal mode uses heavy-tailed (lognormal) flow sizes/durations; quota
+	// and expansion levels keep bounded 8-15 KiB budgets for instant
+	// compression under a 16 KiB per-flow throttle.
+	s.HeavyTail = !a.quota && s.Adaptive
 	return s
 }
 

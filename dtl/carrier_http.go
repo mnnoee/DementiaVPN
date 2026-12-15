@@ -80,6 +80,10 @@ type HTTPCarrierConfig struct {
 	PathStream, PathEvents, PathUpload, PathWS string
 	// Neutral configurable cookie names (defaults "_sid" / "_st").
 	CookieSession, CookieAuth string
+	// SessionLifetimeMin/Max enable natural per-connection rotation (lognormal
+	// lifetime in [min,max]); zero disables automatic lifetime closure.
+	SessionLifetimeMin time.Duration
+	SessionLifetimeMax time.Duration
 }
 
 type httpSession struct {
@@ -363,6 +367,14 @@ func (c *HTTPCarrier) Receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (
 func (c *HTTPCarrier) deliver(addr netip.AddrPort, payload []byte, viaServer bool) {
 	if len(payload) == 0 {
 		return
+	}
+	if c.cfg.Role == "client" {
+		c.mu.Lock()
+		p := c.peers[addr]
+		c.mu.Unlock()
+		if p != nil {
+			p.touch()
+		}
 	}
 	c.mu.Lock()
 	s := c.session
@@ -1048,6 +1060,7 @@ func (c *HTTPCarrier) SendTo(pkt []byte, addr netip.AddrPort) error {
 	if err != nil {
 		return err
 	}
+	peer.touch()
 	buf := append([]byte(nil), pkt...)
 	if len(buf) <= tcpPriorityMaxBytes {
 		enqueueDropHead(peer.prioQueue, buf)
@@ -1060,23 +1073,50 @@ func (c *HTTPCarrier) SendTo(pkt []byte, addr netip.AddrPort) error {
 // --- client side ------------------------------------------------------------
 
 type httpClientPeer struct {
-	carrier    *HTTPCarrier
-	addr       netip.AddrPort
-	profile    string
-	sessionID  string
-	prioQueue  chan []byte
-	bulkQueue  chan []byte
-	done       chan struct{}
-	closeOnce  sync.Once
-	rng        *mrand.Rand
-	cancel     context.CancelFunc
-	connMu     sync.Mutex
-	transports []*http.Transport
-	conns      map[net.Conn]struct{}
-	closed     bool
-	wsConn     net.Conn
-	wsWin      chan struct{}
-	ready      chan error
+	carrier      *HTTPCarrier
+	addr         netip.AddrPort
+	profile      string
+	sessionID    string
+	prioQueue    chan []byte
+	bulkQueue    chan []byte
+	done         chan struct{}
+	closeOnce    sync.Once
+	rng          *mrand.Rand
+	cancel       context.CancelFunc
+	connMu       sync.Mutex
+	transports   []*http.Transport
+	conns        map[net.Conn]struct{}
+	closed       bool
+	wsConn       net.Conn
+	wsWin        chan struct{}
+	ready        chan error
+	lastActivity atomic.Int64
+}
+
+func (p *httpClientPeer) touch() { p.lastActivity.Store(time.Now().UnixNano()) }
+
+// watchIdle closes a client HTTP session after it has been idle for the
+// sampled window, producing natural short-lived connections between user
+// bursts without cutting an active transfer mid-flight. A fresh session is
+// dialed by peerFor on the next WireGuard packet.
+func (p *httpClientPeer) watchIdle(idle time.Duration) {
+	if idle <= 0 {
+		return
+	}
+	for {
+		timer := time.NewTimer(idle)
+		select {
+		case <-p.done:
+			timer.Stop()
+			return
+		case <-timer.C:
+		}
+		last := time.Unix(0, p.lastActivity.Load())
+		if time.Since(last) >= idle {
+			p.close()
+			return
+		}
+	}
 }
 
 func (p *httpClientPeer) close() {
@@ -1295,7 +1335,11 @@ func (c *HTTPCarrier) peerFor(addr netip.AddrPort) (*httpClientPeer, error) {
 		return existing, nil
 	}
 	c.peers[addr] = p
+	p.touch()
 	c.mu.Unlock()
+	if idle := p.sampleLifetime(); idle > 0 {
+		go p.watchIdle(idle)
+	}
 	switch profile {
 	case "splithttp":
 		go c.runSplitHTTP(ctx, p)
@@ -1332,12 +1376,23 @@ func (c *HTTPCarrier) peerFor(addr netip.AddrPort) (*httpClientPeer, error) {
 
 // flushDelay returns a randomized small-batch flush delay for HTTP profiles.
 func (p *httpClientPeer) flushDelay() time.Duration {
-	return time.Duration(1+p.rng.Intn(6)) * time.Millisecond
+	return sampleLognormalDuration(p.rng, 300*time.Microsecond, 8*time.Millisecond)
 }
 
-// coalesceTarget returns a randomized plaintext coalescing target per flush.
+// coalesceTarget returns a heavy-tailed plaintext coalescing target per flush.
 func (p *httpClientPeer) coalesceTarget() int {
-	return 2048 + p.rng.Intn(12*1024)
+	return sampleLognormalInt(p.rng, 256, 16*1024)
+}
+
+// sampleLifetime returns a lognormal connection lifetime in the configured
+// range; zero means automatic lifetime rotation is disabled.
+func (p *httpClientPeer) sampleLifetime() time.Duration {
+	lo := p.carrier.cfg.SessionLifetimeMin
+	hi := p.carrier.cfg.SessionLifetimeMax
+	if lo <= 0 || hi <= 0 {
+		return 0
+	}
+	return sampleLognormalDuration(p.rng, lo, hi)
 }
 
 func (p *httpClientPeer) nextBatch(wait time.Duration, maxBytes int, pad bool) ([]byte, bool) {
@@ -1830,25 +1885,27 @@ func newStreamCarrier(cfg *BindConfig, engine *EpochEngine, role string, onClose
 	tf := cfg.TCPFallback
 	if tf.isNginxMode() {
 		return NewHTTPCarrier(HTTPCarrierConfig{
-			Role:          role,
-			SelfSNI:       tf.SelfSNI,
-			ListenUnix:    tf.ListenUnix,
-			DialAddr:      tf.RemoteAddr,
-			DialAddrs:     cfg.tcpDialAddrs(),
-			SendQueueSize: tf.SendQueueSize,
-			IdleTimeout:   tf.IdleTimeout,
-			OnPeerClose:   onClose,
-			Engine:        engine,
-			Profiles:      tf.HTTPProfiles,
-			UTLSProfiles:  tf.UTLSProfiles,
-			UTLSSpecFile:  tf.UTLSSpecFile,
-			ALPN:          tf.ALPN,
-			CookieSession: tf.CookieSession,
-			CookieAuth:    tf.CookieAuth,
-			PathStream:    tf.PathStream,
-			PathEvents:    tf.PathEvents,
-			PathUpload:    tf.PathUpload,
-			PathWS:        tf.PathWS,
+			Role:               role,
+			SelfSNI:            tf.SelfSNI,
+			ListenUnix:         tf.ListenUnix,
+			DialAddr:           tf.RemoteAddr,
+			DialAddrs:          cfg.tcpDialAddrs(),
+			SendQueueSize:      tf.SendQueueSize,
+			IdleTimeout:        tf.IdleTimeout,
+			OnPeerClose:        onClose,
+			Engine:             engine,
+			Profiles:           tf.HTTPProfiles,
+			UTLSProfiles:       tf.UTLSProfiles,
+			UTLSSpecFile:       tf.UTLSSpecFile,
+			ALPN:               tf.ALPN,
+			CookieSession:      tf.CookieSession,
+			CookieAuth:         tf.CookieAuth,
+			PathStream:         tf.PathStream,
+			PathEvents:         tf.PathEvents,
+			PathUpload:         tf.PathUpload,
+			PathWS:             tf.PathWS,
+			SessionLifetimeMin: tf.SessionLifetimeMin,
+			SessionLifetimeMax: tf.SessionLifetimeMax,
 		})
 	}
 	return NewTCPCarrier(TCPCarrierConfig{

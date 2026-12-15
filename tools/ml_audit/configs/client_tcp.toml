@@ -47,6 +47,14 @@ send_queue_size = 64
 utls_profiles = ["pq_hybrid"]
 alpn = ["h2", "http/1.1"]
 http_profiles = ["splithttp", "grpc", "poll", "websocket"]
+cookie_session = "_sid"
+cookie_auth = "_st"
+path_stream = "/api/v1/stream"
+path_events = "/events"
+path_upload = "/upload"
+path_ws = "/ws"
+session_lifetime_min = "80ms"
+session_lifetime_max = "300ms"
 failback_interval = "1s"
 failback_timeout = "500ms"
 

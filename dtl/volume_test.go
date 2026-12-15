@@ -276,3 +276,68 @@ func TestVolumeShaperUnlimitedZeroDelay(t *testing.T) {
 		t.Fatalf("stealth mode burst completed in %v, expected soft pacing delay", elapsed)
 	}
 }
+
+func TestVolumeShaperEmpiricalBurstPause(t *testing.T) {
+	prof := &TrafficProfile{
+		Name:           "empirical",
+		SizeQuantiles:  []int{48, 1200},
+		SizeHistogram:  [][2]int{{48, 2}, {1200, 8}},
+		IATQuantilesMS: []float64{50, 50, 50},
+		MaxPacketSize:  MaxUDPPayload,
+	}
+	shaper := newVolumeShaperSeeded(7)
+	now := time.Unix(1_700_000_000, 0)
+	zeros, pauses := 0, 0
+	var maxPause time.Duration
+	for i := 0; i < 2000; i++ {
+		d := shaper.Delay(prof, now)
+		if d == 0 {
+			zeros++
+		} else {
+			pauses++
+			if d > maxPause {
+				maxPause = d
+			}
+		}
+		now = now.Add(d + 100*time.Microsecond)
+	}
+	if zeros < 1500 || pauses < 50 {
+		t.Fatalf("unexpected burst/pause mix: zeros=%d pauses=%d", zeros, pauses)
+	}
+	if maxPause > 15*time.Millisecond {
+		t.Fatalf("pause %v exceeds 15ms RTP-safe cap", maxPause)
+	}
+	// Sparse packets (>15ms apart) must not incur extra pause.
+	if d := shaper.Delay(prof, now.Add(25*time.Millisecond)); d != 0 {
+		t.Fatalf("sparse packet delayed by %v", d)
+	}
+}
+
+func TestAdaptiveScheduleHeavyTailOnlyNormal(t *testing.T) {
+	cfg := testBindConfig()
+	cfg.Hopping = HoppingSchedule{
+		Mode: HoppingHybrid, Adaptive: true,
+		IntervalMin: time.Second, IntervalMax: 90 * time.Second,
+		BytesMin: 128 << 10, BytesMax: 4 << 20,
+		QuotaBytesMin: 8192, QuotaBytesMax: 11264,
+		QuotaTriggerMin: 12 << 10, QuotaTriggerMax: 32 << 10, QuotaRecoverAfter: 2,
+	}
+	b := NewBind(testSecret(), cfg)
+	normal := b.adaptiveScheduleLocked(&b.adaptive)
+	if !normal.HeavyTail {
+		t.Fatal("normal adaptive schedule should enable heavy-tail sampling")
+	}
+	b.enterQuotaMode(16 << 10)
+	quota := b.adaptiveScheduleLocked(&b.adaptive)
+	if quota.HeavyTail {
+		t.Fatal("quota schedule must stay bounded/uniform for 8-11 KiB compression")
+	}
+	if quota.BytesMin != 8192 || quota.BytesMax != 11264 {
+		t.Fatalf("quota bounds changed: %d..%d", quota.BytesMin, quota.BytesMax)
+	}
+	b.adaptive.quota = false
+	s := b.adaptiveScheduleLocked(&b.adaptive)
+	if !s.HeavyTail {
+		t.Fatal("normal schedule lost heavy-tail after quota recovery")
+	}
+}

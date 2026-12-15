@@ -199,6 +199,8 @@ path_stream = "/v1/s"
 path_events = "/v1/e"
 path_upload = "/v1/u"
 path_ws = "/v1/w"
+session_lifetime_min = "15ms"
+session_lifetime_max = "1500ms"
 `
 	if err := os.WriteFile(cfgPath, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
@@ -225,6 +227,9 @@ path_ws = "/v1/w"
 		tf.PathStream != "/v1/s" || tf.PathEvents != "/v1/e" ||
 		tf.PathUpload != "/v1/u" || tf.PathWS != "/v1/w" {
 		t.Fatalf("cookie/path config lost: %+v", tf)
+	}
+	if tf.SessionLifetimeMin != 15*time.Millisecond || tf.SessionLifetimeMax != 1500*time.Millisecond {
+		t.Fatalf("session lifetime config lost: %+v", tf)
 	}
 	if !streamListenConfigured(tf) {
 		t.Fatal("nginx unix listener not recognized")

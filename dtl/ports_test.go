@@ -148,3 +148,47 @@ func mustPortSpec(t *testing.T, s string) *PortSpec {
 	}
 	return spec
 }
+
+func TestHeavyTailLognormalSampling(t *testing.T) {
+	sched := HoppingSchedule{
+		Mode: HoppingHybrid, Selection: SelectEpochDeterministic,
+		IntervalMin: time.Second, IntervalMax: 90 * time.Second,
+		BytesMin: 128 << 10, BytesMax: 4 << 20,
+		HeavyTail: true,
+	}
+	p := &rotationPlanner{sched: sched}
+	start := time.Unix(1000, 0)
+	var shortBytes, longBytes int
+	minB, maxB := 1<<40, 0
+	for i := 0; i < 400; i++ {
+		p.reset(start, 0)
+		p.mu.Lock()
+		nb := p.nextBytes
+		d := p.nextAt.Sub(start)
+		p.mu.Unlock()
+		if d < time.Second || d > 90*time.Second {
+			t.Fatalf("duration %v out of bounds", d)
+		}
+		if nb < (128<<10) || nb > (4<<20) {
+			t.Fatalf("bytes %d out of bounds", nb)
+		}
+		if nb < minB {
+			minB = nb
+		}
+		if nb > maxB {
+			maxB = nb
+		}
+		if nb < 512<<10 {
+			shortBytes++
+		}
+		if nb > 2<<20 {
+			longBytes++
+		}
+	}
+	if shortBytes == 0 || longBytes == 0 {
+		t.Fatalf("distribution is not heavy-tailed: short=%d long=%d min=%d max=%d", shortBytes, longBytes, minB, maxB)
+	}
+	if maxB-minB < 2<<20 {
+		t.Fatalf("range too narrow: %d..%d", minB, maxB)
+	}
+}
