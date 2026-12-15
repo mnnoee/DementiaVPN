@@ -60,7 +60,7 @@ type hopper struct {
 
 func newHopper(first *net.UDPConn) *hopper {
 	return &hopper{
-		incoming:   make(chan inboundPacket, 128),
+		incoming:   make(chan inboundPacket, 2048),
 		done:       make(chan struct{}),
 		sockets:    map[*net.UDPConn]socketState{first: {generation: 1, created: time.Now()}},
 		current:    first,
@@ -76,13 +76,15 @@ type UDPCarrier struct {
 	// grace is how long rotated-out sockets stay readable.
 	grace time.Duration
 
-	mu       sync.Mutex
-	udp      *net.UDPConn
-	hopper   *hopper
-	prepared *net.UDPConn
-	multi    *multiBind
-	mark     uint32
-	bufPool  sync.Pool
+	mu         sync.Mutex
+	udp        *net.UDPConn
+	hopper     *hopper
+	prepared   *net.UDPConn
+	multi      *multiBind
+	mark       uint32
+	bufPool    sync.Pool
+	msgsPool   sync.Pool
+	batchConns sync.Map // *net.UDPConn -> batchPacketConn
 
 	// Multi-IP server configuration. bindAddrs is the union of ingress and
 	// egress addresses; replyMap maps an ingress local IP to the source IP
@@ -103,6 +105,9 @@ func NewUDPCarrier(sourcePortHopping bool) *UDPCarrier {
 	c.bufPool.New = func() any {
 		buf := make([]byte, 2048)
 		return &buf
+	}
+	c.msgsPool.New = func() any {
+		return newBatchMsgSet()
 	}
 	return c
 }
@@ -175,7 +180,7 @@ func (c *UDPCarrier) Open(port uint16) (uint16, error) {
 
 func (c *UDPCarrier) openMultiLocked(port uint16) (uint16, error) {
 	m := &multiBind{
-		incoming: make(chan inboundPacket, 512),
+		incoming: make(chan inboundPacket, 2048),
 		done:     make(chan struct{}),
 		socks:    make(map[netip.Addr]*net.UDPConn),
 	}
@@ -262,7 +267,12 @@ func (c *UDPCarrier) SetMark(mark uint32) error {
 	return nil
 }
 
-func (c *UDPCarrier) BatchSize() int { return 1 }
+func (c *UDPCarrier) BatchSize() int {
+	if batchEnabled() {
+		return conn.IdealBatchSize
+	}
+	return 1
+}
 
 func (c *UDPCarrier) SendTo(pkt []byte, addr netip.AddrPort) error {
 	c.mu.Lock()
@@ -461,96 +471,95 @@ func (c *UDPCarrier) Receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (i
 	if udp == nil {
 		return 0, net.ErrClosed
 	}
-	if len(bufs) == 0 {
-		return 0, nil
-	}
-	n, addr, err := udp.ReadFromUDPAddrPort(bufs[0])
-	if err != nil {
-		return 0, err
-	}
-	sizes[0] = n
-	eps[0] = &Endpoint{AddrPort: addr}
-	return 1, nil
+	return c.receiveSingle(udp, bufs, sizes, eps)
 }
 
 func (c *UDPCarrier) receiveMulti(m *multiBind, bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
 	if len(bufs) == 0 {
 		return 0, nil
 	}
-	select {
-	case pkt := <-m.incoming:
-		defer c.bufPool.Put(pkt.pool)
-		n := copy(bufs[0], pkt.buf)
-		sizes[0] = n
-		eps[0] = &Endpoint{AddrPort: pkt.addr, local: pkt.local}
+	count := 0
+	for count < len(bufs) {
+		var pkt inboundPacket
+		if count == 0 {
+			select {
+			case pkt = <-m.incoming:
+			case <-m.done:
+				return 0, net.ErrClosed
+			}
+		} else {
+			select {
+			case pkt = <-m.incoming:
+			default:
+				return count, nil
+			}
+		}
+		n := copy(bufs[count], pkt.buf)
+		sizes[count] = n
+		eps[count] = &Endpoint{AddrPort: pkt.addr, local: pkt.local}
 		c.recordLocal(pkt.addr, pkt.local)
-		return 1, nil
-	case <-m.done:
-		return 0, net.ErrClosed
+		c.bufPool.Put(pkt.pool)
+		count++
 	}
+	return count, nil
 }
 
 // startMultiReader pumps datagrams from one per-IP socket into the multi-bind
 // queue, remembering which local server IP received each packet.
 func (c *UDPCarrier) startMultiReader(m *multiBind, sock *net.UDPConn, local netip.Addr) {
-	go func() {
-		for {
-			bufp := c.bufPool.Get().(*[]byte)
-			buf := *bufp
-			n, addr, err := sock.ReadFromUDPAddrPort(buf)
-			if err != nil {
-				c.bufPool.Put(bufp)
-				return
-			}
-			select {
-			case m.incoming <- inboundPacket{buf: buf[:n], pool: bufp, addr: addr, sock: sock, local: local}:
-			case <-m.done:
-				c.bufPool.Put(bufp)
-				return
-			default:
-				c.bufPool.Put(bufp)
-			}
+	go c.readSocketLoop(sock, local, func(pkt inboundPacket) bool {
+		select {
+		case m.incoming <- pkt:
+			return true
+		case <-m.done:
+			return false
+		default:
+			return false
 		}
-	}()
+	})
 }
 
 func (c *UDPCarrier) receiveHopped(h *hopper, bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
 	if len(bufs) == 0 {
 		return 0, nil
 	}
-	select {
-	case pkt := <-h.incoming:
-		defer c.bufPool.Put(pkt.pool)
-		n := copy(bufs[0], pkt.buf)
-		sizes[0] = n
-		eps[0] = &Endpoint{AddrPort: pkt.addr}
-		return 1, nil
-	case <-h.done:
-		return 0, net.ErrClosed
+	count := 0
+	for count < len(bufs) {
+		var pkt inboundPacket
+		if count == 0 {
+			select {
+			case pkt = <-h.incoming:
+			case <-h.done:
+				return 0, net.ErrClosed
+			}
+		} else {
+			select {
+			case pkt = <-h.incoming:
+			default:
+				return count, nil
+			}
+		}
+		n := copy(bufs[count], pkt.buf)
+		sizes[count] = n
+		eps[count] = &Endpoint{AddrPort: pkt.addr}
+		c.bufPool.Put(pkt.pool)
+		count++
 	}
+	return count, nil
 }
 
 // startReader pumps datagrams from one socket into the hopper channel. The
 // channel is bounded: if the device does not keep up, packets are dropped
 // rather than blocking the reader.
 func (c *UDPCarrier) startReader(sock *net.UDPConn, h *hopper) {
-	go func() {
-		for {
-			bufp := c.bufPool.Get().(*[]byte)
-			buf := *bufp
-			n, addr, err := sock.ReadFromUDPAddrPort(buf)
-			if err != nil {
-				c.bufPool.Put(bufp)
-				return
-			}
-			select {
-			case h.incoming <- inboundPacket{buf: buf[:n], pool: bufp, addr: addr, sock: sock}:
-			case <-h.done:
-				c.bufPool.Put(bufp)
-				return
-			default:
-				c.bufPool.Put(bufp)
-			}
+	go c.readSocketLoop(sock, netip.Addr{}, func(pkt inboundPacket) bool {
+		select {
+		case h.incoming <- pkt:
+			return true
+		case <-h.done:
+			return false
+		default:
+			return false
 		}
-	}()
+	})
 }

@@ -179,6 +179,9 @@ type Bind struct {
 	coverSent   map[coverKey]time.Time
 	coverSendMu sync.Mutex
 
+	// sendBatchPool reuses the per-Send batch slice (up to IdealBatchSize).
+	sendBatchPool sync.Pool
+
 	replayMu sync.Mutex
 	replay   map[replayKey]*replay.Filter
 }
@@ -348,6 +351,10 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 	}
 	if b.isServerRole() && cfg.ReverseCoverDelay == 0 {
 		b.cfg.ReverseCoverDelay = 5 * time.Millisecond
+	}
+	b.sendBatchPool.New = func() any {
+		s := make([][]byte, 0, conn.IdealBatchSize)
+		return &s
 	}
 	b.syncCtl = NewSyncController(b.clock, cfg.VRTC.RTTWindowSize, cfg.VRTC.MaxSlewStep)
 	b.nextSyncAt.Store(b.clock.Now().Add(time.Second).UnixNano())
@@ -803,7 +810,48 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	b.lastSend.Store(now.UnixNano())
 	b.noteCoverSend(e.AddrPort, e.local)
 
-	dst := b.sendDestination(e.AddrPort, keys)
+	batchPtr := b.sendBatchPool.Get().(*[][]byte)
+	batch := (*batchPtr)[:0]
+	defer func() {
+		for i := range batch {
+			batch[i] = nil
+		}
+		*batchPtr = batch[:0]
+		b.sendBatchPool.Put(batchPtr)
+	}()
+	var dst netip.AddrPort
+	flush := func() error {
+		if len(batch) == 0 {
+			return nil
+		}
+		c := b.getCarrier()
+		var err error
+		if bs, ok := c.(interface {
+			SendBatch([][]byte, netip.AddrPort) error
+		}); ok {
+			err = bs.SendBatch(batch, dst)
+		} else {
+			for _, pkt := range batch {
+				if err = c.SendTo(pkt, dst); err != nil {
+					break
+				}
+			}
+		}
+		for i := range batch {
+			batch[i] = nil
+		}
+		batch = batch[:0]
+		return err
+	}
+	enqueue := func(pkt []byte) error {
+		batch = append(batch, pkt)
+		if len(batch) >= conn.IdealBatchSize {
+			return flush()
+		}
+		return nil
+	}
+
+	dst = b.sendDestination(e.AddrPort, keys)
 
 	for _, buf := range bufs {
 		b.sentSinceMark.Add(uint64(len(buf)))
@@ -813,7 +861,7 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 				if err != nil {
 					return err
 				}
-				if err := b.getCarrier().SendTo(decoy, dst); err != nil {
+				if err := enqueue(decoy); err != nil {
 					return err
 				}
 			}
@@ -823,7 +871,7 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 			if err != nil {
 				return err
 			}
-			if err := b.getCarrier().SendTo(initPkt, dst); err != nil {
+			if err := enqueue(initPkt); err != nil {
 				return err
 			}
 		}
@@ -834,22 +882,30 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 		}
 		if b.shaper != nil {
 			if delay := b.shaper.Delay(b.activeTrafficProfile(), time.Now()); delay > 0 {
+				// Preserve soft pacing: send the already-sealed batch first,
+				// then sleep before enqueueing this packet.
+				if err := flush(); err != nil {
+					return err
+				}
 				time.Sleep(delay)
 			}
 		}
-		if err := b.getCarrier().SendTo(pkt, dst); err != nil {
+		if err := enqueue(pkt); err != nil {
 			return err
 		}
 		b.bytesOnPair.Add(uint64(len(pkt)))
 		if !b.usingTCP() {
 			b.maybePrewarm()
 			if b.planner.dueBytes(int(b.bytesOnPair.Load())) {
+				if err := flush(); err != nil {
+					return err
+				}
 				b.maybeBudgetRotate(keys)
 				dst = b.sendDestination(e.AddrPort, keys)
 			}
 		}
 	}
-	return nil
+	return flush()
 }
 
 // receive reads datagrams from the carrier, unwraps them and hands WireGuard
@@ -1516,28 +1572,37 @@ func (d *dualCarrier) Open(port uint16) (uint16, error) {
 // reopened carrier never shares state with an older pump.
 func (d *dualCarrier) pump(c Carrier, via transportKind, recv chan dualInbound, done <-chan struct{}) {
 	defer d.wg.Done()
-	buf := make([]byte, 65535)
-	sizes := []int{0}
-	eps := []conn.Endpoint{nil}
+	batch := conn.IdealBatchSize
+	bufs := make([][]byte, batch)
+	for i := range bufs {
+		bufs[i] = make([]byte, 2048)
+	}
+	sizes := make([]int, batch)
+	eps := make([]conn.Endpoint, batch)
 	for {
-		n, err := c.Receive([][]byte{buf}, sizes, eps)
+		n, err := c.Receive(bufs, sizes, eps)
 		if err != nil {
 			return
 		}
-		if n == 0 || sizes[0] == 0 {
+		if n == 0 {
 			continue
 		}
-		ep, ok := eps[0].(*Endpoint)
-		if !ok {
-			continue
-		}
-		payload := make([]byte, sizes[0])
-		copy(payload, buf[:sizes[0]])
-		select {
-		case recv <- dualInbound{payload: payload, addr: ep.AddrPort, local: ep.local, via: via}:
-		case <-done:
-			return
-		default: // device is not keeping up: drop
+		for i := 0; i < n; i++ {
+			if sizes[i] == 0 {
+				continue
+			}
+			ep, ok := eps[i].(*Endpoint)
+			if !ok {
+				continue
+			}
+			payload := make([]byte, sizes[i])
+			copy(payload, bufs[i][:sizes[i]])
+			select {
+			case recv <- dualInbound{payload: payload, addr: ep.AddrPort, local: ep.local, via: via}:
+			case <-done:
+				return
+			default: // device is not keeping up: drop
+			}
 		}
 	}
 }
@@ -1582,14 +1647,27 @@ func (d *dualCarrier) Receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (
 	if recv == nil {
 		return 0, net.ErrClosed
 	}
+	var first dualInbound
 	select {
-	case pkt := <-recv:
-		n := copy(bufs[0], pkt.payload)
-		sizes[0] = n
-		eps[0] = &Endpoint{AddrPort: pkt.addr, local: pkt.local, via: pkt.via}
-		return 1, nil
+	case first = <-recv:
 	case <-done:
 		return 0, net.ErrClosed
+	}
+	count := 0
+	for {
+		n := copy(bufs[count], first.payload)
+		sizes[count] = n
+		eps[count] = &Endpoint{AddrPort: first.addr, local: first.local, via: first.via}
+		count++
+		if count >= len(bufs) {
+			return count, nil
+		}
+		select {
+		case first = <-recv:
+			continue
+		default:
+			return count, nil
+		}
 	}
 }
 
@@ -1598,6 +1676,20 @@ func (d *dualCarrier) SendTo(pkt []byte, addr netip.AddrPort) error {
 		return d.tcp.SendTo(pkt, addr)
 	}
 	return d.udp.SendTo(pkt, addr)
+}
+
+// SendBatch sends UDP batches through sendmmsg; TCP sessions still enqueue
+// each frame individually.
+func (d *dualCarrier) SendBatch(pkts [][]byte, addr netip.AddrPort) error {
+	if d.usesTCP(addr) {
+		for _, pkt := range pkts {
+			if err := d.tcp.SendTo(pkt, addr); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	return d.udp.SendBatch(pkts, addr)
 }
 
 // notePeer records which transport carried the last valid packet from addr.

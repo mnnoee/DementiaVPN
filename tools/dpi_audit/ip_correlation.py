@@ -26,7 +26,7 @@ import sys
 
 def read_tshark(path):
     fields = [
-        "frame.time_epoch", "ip.src", "ip.dst",
+        "frame.time_epoch", "ip.src", "ip.dst", "ipv6.src", "ipv6.dst",
         "udp.srcport", "udp.dstport", "tcp.srcport", "tcp.dstport",
         "frame.len", "_ws.col.Protocol",
     ]
@@ -37,7 +37,9 @@ def read_tshark(path):
         parts = line.split("\t")
         if len(parts) != len(fields):
             continue
-        ts, src, dst, usp, udp, tsp, tdp, length, proto = parts
+        ts, ip4s, ip4d, ip6s, ip6d, usp, udp, tsp, tdp, length, proto = parts
+        src = ip4s or ip6s
+        dst = ip4d or ip6d
         if not src or not dst:
             continue
         try:
