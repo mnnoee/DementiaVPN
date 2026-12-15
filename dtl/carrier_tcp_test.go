@@ -495,3 +495,227 @@ func TestTCPCarrierPriorityUnderBulkFlood(t *testing.T) {
 		t.Fatal("expected some bulk frames to be delivered alongside interactive frames")
 	}
 }
+
+// TestTCPClientHelloNDPI61Clean captures the raw ClientHello emitted by
+// TCPCarrier and validates it against nDPI 6.1's exact checkExtensions() rules
+// (temp/refs/nDPI/src/lib/protocols/tls.c:2285-2366):
+//  1. Fits in a single TCP segment (<= 1200 B) so extension_payload_offset +
+//     extension_len never exceeds packet->payload_packet_len ("Invalid extension len").
+//  2. Every extension ID is allowed (<= 59 and not DTLS-only 53/54, or 65281,
+//     65037, or in nDPI's allowed_non_iana_extensions table).
+//  3. Keeps 32-byte SessionID HMAC auth and standard ALPN ("h2", "http/1.1").
+func TestTCPClientHelloNDPI61Clean(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ln.Close()
+
+	captured := make(chan []byte, 1)
+	go func() {
+		c, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer c.Close()
+		_ = c.SetReadDeadline(time.Now().Add(2 * time.Second))
+		raw, _, _ := readClientHello(c)
+		captured <- raw
+	}()
+
+	engine := newTCPEngine()
+	cli := NewTCPCarrier(TCPCarrierConfig{
+		Role: "client", SelfSNI: "vpn.test.lab", Engine: engine,
+	})
+	if _, err := cli.Open(0); err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	// SendTo dials and sends ClientHello; handshake fails when our capture listener closes.
+	_ = cli.SendTo([]byte("probe"), ln.Addr().(*net.TCPAddr).AddrPort())
+
+	var raw []byte
+	select {
+	case raw = <-captured:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout capturing ClientHello")
+	}
+
+	if len(raw) == 0 || len(raw) > 1200 {
+		t.Fatalf("ClientHello record len = %d, want (0, 1200] to fit in one TCP segment", len(raw))
+	}
+
+	info, ok := parseClientHello(raw)
+	if !ok {
+		t.Fatalf("parseClientHello failed on %d-byte record", len(raw))
+	}
+	if info.sni != "vpn.test.lab" {
+		t.Fatalf("SNI = %q, want vpn.test.lab", info.sni)
+	}
+	if len(info.alpn) != 2 || info.alpn[0] != "h2" || info.alpn[1] != "http/1.1" {
+		t.Fatalf("ALPN = %v, want [h2 http/1.1]", info.alpn)
+	}
+	srv := NewTCPCarrier(TCPCarrierConfig{
+		Role: "server", SelfSNI: "vpn.test.lab", Engine: engine,
+	})
+	if !srv.validSession(time.Now(), info) {
+		t.Fatal("SessionID HMAC did not validate")
+	}
+
+	// Exact allowed_non_iana_extensions table from nDPI 6.1 tls.c:2295-2312.
+	allowedNonIANA := map[uint16]bool{
+		13172: true, 30032: true, 65445: true,
+		2570: true, 6682: true, 10794: true, 14906: true, 19018: true, 23130: true, 27242: true,
+		31354: true, 35466: true, 39578: true, 43690: true, 47802: true, 51914: true, 56026: true,
+		60138: true, 64250: true,
+		1035: true, 16696: true,
+		102: true, 129: true, 52243: true, 52244: true, 57363: true, 65279: true, 65413: true,
+		17513: true, 17613: true, 51764: true, 4832: true,
+		65281: true, 65037: true,
+	}
+
+	// Walk all extensions in the captured ClientHello and verify none trip nDPI 6.1.
+	hsLen := int(raw[6])<<16 | int(raw[7])<<8 | int(raw[8])
+	p := raw[9 : 9+hsLen]
+	off := 34
+	off += 1 + int(p[off])                           // session_id
+	off += 2 + int(binary.BigEndian.Uint16(p[off:])) // cipher_suites
+	off += 1 + int(p[off])                           // compression_methods
+	extTotal := int(binary.BigEndian.Uint16(p[off:]))
+	off += 2
+	ext := p[off : off+extTotal]
+	extCount := 0
+	for len(ext) >= 4 {
+		extID := binary.BigEndian.Uint16(ext[0:2])
+		extLen := int(binary.BigEndian.Uint16(ext[2:4]))
+		if len(ext) < 4+extLen {
+			t.Fatalf("extension %d truncated: len=%d remaining=%d", extID, extLen, len(ext)-4)
+		}
+		if extID == 53 || extID == 54 {
+			t.Fatalf("DTLS-only extension %d emitted in TLS ClientHello", extID)
+		}
+		if extID > 59 && !allowedNonIANA[extID] {
+			t.Fatalf("nDPI 6.1 would flag NDPI_TLS_SUSPICIOUS_EXTENSION for ext id %d", extID)
+		}
+		ext = ext[4+extLen:]
+		extCount++
+	}
+	if extCount < 8 {
+		t.Fatalf("too few extensions parsed: %d", extCount)
+	}
+}
+
+// TestBindTCPNoSpuriousByteBudgetRotation is the regression test for Bug 2:
+// with a 10 KB UDP byte-budget hopping schedule and tcp_fallback.force = true,
+// sending >256 KB must keep a single persistent TCP/TLS connection (0 spurious
+// rotations) with 0% interactive packet loss.
+func TestBindTCPNoSpuriousByteBudgetRotation(t *testing.T) {
+	srvCfg := testBindConfig()
+	srvCfg.VolumeProfile = VolumeProfileConfig{Mode: "unlimited"}
+	srvCfg.TCPFallback = TCPFallbackConfig{
+		Enabled: true, Force: true, SelfSNI: "vpn.test.lab",
+		ListenAddr: netip.MustParseAddrPort("127.0.0.1:0"), SendQueueSize: 64,
+	}
+	srv := NewBind(testSecret(), srvCfg)
+	port := openTestBind(t, srv)
+
+	cliCfg := testBindConfig()
+	cliCfg.VolumeProfile = VolumeProfileConfig{Mode: "unlimited"}
+	cliCfg.PortHopping = true
+	cliCfg.SourcePortHopping = true
+	cliCfg.Hopping = HoppingSchedule{
+		Mode:     HoppingBytes,
+		BytesMin: 10_000,
+		BytesMax: 10_000,
+	}
+	cliCfg.TCPFallback = TCPFallbackConfig{
+		Enabled: true, Force: true, SelfSNI: "vpn.test.lab", SendQueueSize: 64,
+	}
+	cli := NewBind(testSecret(), cliCfg)
+	openTestBind(t, cli)
+
+	serverAddr := &Endpoint{AddrPort: netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port)}
+
+	// Establish the single TLS session and capture the initial *tcpPeer pointer.
+	if err := cli.Send([][]byte{[]byte("init")}, serverAddr); err != nil {
+		t.Fatal(err)
+	}
+	if got := receivePayload(t, srv.receive); string(got) != "init" {
+		t.Fatalf("init got %q", got)
+	}
+
+	tcpCli := cli.getCarrier().(*TCPCarrier)
+	tcpCli.mu.Lock()
+	initialPeer := tcpCli.peers[serverAddr.AddrPort]
+	tcpCli.mu.Unlock()
+	if initialPeer == nil {
+		t.Fatal("missing initial client tcpPeer")
+	}
+
+	const (
+		bulkFrames = 240 // 240 * 1200 B = 288 KB (> 256 KB, > 28x the 10 KB budget)
+		pingCount  = 24
+	)
+
+	var (
+		gotBytes atomic.Int64
+		gotPings atomic.Int32
+		doneRecv = make(chan struct{})
+	)
+	go func() {
+		defer close(doneRecv)
+		buf := make([]byte, 4096)
+		sizes := []int{0}
+		eps := []conn.Endpoint{nil}
+		for gotBytes.Load() < 256*1024 || gotPings.Load() < pingCount {
+			n, err := srv.receive([][]byte{buf}, sizes, eps)
+			if err != nil {
+				return
+			}
+			if n == 0 || sizes[0] == 0 {
+				continue
+			}
+			p := buf[:sizes[0]]
+			if len(p) >= 4 && string(p[:4]) == "PING" {
+				gotPings.Add(1)
+			} else {
+				gotBytes.Add(int64(len(p)))
+			}
+		}
+	}()
+
+	bulk := bytes.Repeat([]byte{0x42}, 1200)
+	for i := 0; i < bulkFrames; i++ {
+		if err := cli.Send([][]byte{bulk}, serverAddr); err != nil {
+			t.Fatal(err)
+		}
+		if i%10 == 0 {
+			ping := make([]byte, 64)
+			copy(ping[:4], "PING")
+			if err := cli.Send([][]byte{ping}, serverAddr); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// Pace slightly so we don't overflow SendQueueSize=64 on loopback.
+		if i%16 == 15 {
+			time.Sleep(2 * time.Millisecond)
+		}
+	}
+
+	select {
+	case <-doneRecv:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("timeout: got %d bytes and %d/%d pings", gotBytes.Load(), gotPings.Load(), pingCount)
+	}
+
+	tcpCli.mu.Lock()
+	finalPeer := tcpCli.peers[serverAddr.AddrPort]
+	tcpCli.mu.Unlock()
+	if finalPeer != initialPeer {
+		t.Fatalf("TCPCarrier rotated peer during >256KB transfer (initial=%p final=%p)", initialPeer, finalPeer)
+	}
+	if gotPings.Load() != pingCount {
+		t.Fatalf("pings = %d/%d, want 0%% loss", gotPings.Load(), pingCount)
+	}
+}

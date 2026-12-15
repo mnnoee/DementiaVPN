@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 )
 
@@ -210,6 +211,7 @@ func ParseHoppingSchedule(mode, selection, interval, intervalMin, intervalMax st
 
 // rotationPlanner tracks the next rotation trigger at runtime.
 type rotationPlanner struct {
+	mu        sync.Mutex
 	sched     HoppingSchedule
 	nextAt    time.Time
 	nextBytes int
@@ -223,6 +225,8 @@ func newRotationPlanner(s HoppingSchedule) *rotationPlanner {
 
 // reset re-arms the trigger after a rotation.
 func (p *rotationPlanner) reset(now time.Time, bytes int) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	s := p.sched
 	var rnd [4]byte
 	_, _ = rand.Read(rnd[:])
@@ -253,6 +257,8 @@ func (p *rotationPlanner) reset(now time.Time, bytes int) {
 
 // due reports whether a rotation should happen now.
 func (p *rotationPlanner) due(now time.Time, bytes int) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
 	switch p.sched.Mode {
 	case HoppingFixed, HoppingRandom:
 		return !p.nextAt.IsZero() && !now.Before(p.nextAt)
@@ -262,6 +268,31 @@ func (p *rotationPlanner) due(now time.Time, bytes int) bool {
 		return (!p.nextAt.IsZero() && !now.Before(p.nextAt)) || bytes >= p.nextBytes
 	default:
 		return false
+	}
+}
+
+// dueBytes reports whether a genuine byte-budget threshold has been crossed.
+func (p *rotationPlanner) dueBytes(bytes int) bool {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	switch p.sched.Mode {
+	case HoppingBytes, HoppingHybrid:
+		return p.nextBytes > 0 && bytes >= p.nextBytes
+	default:
+		return false
+	}
+}
+
+// byteThreshold returns the current byte-budget threshold, or 0 if hopping is
+// not byte-triggered.
+func (p *rotationPlanner) byteThreshold() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	switch p.sched.Mode {
+	case HoppingBytes, HoppingHybrid:
+		return p.nextBytes
+	default:
+		return 0
 	}
 }
 

@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1236,5 +1238,325 @@ func TestForceDisablesFailback(t *testing.T) {
 	b.maybeFailbackToUDP()
 	if b.lastFailbackProbe.Load() != 0 {
 		t.Fatal("failback probe started despite Force=true")
+	}
+}
+
+// quotaNet simulates a strict per-5-tuple bidirectional UDP byte quota
+// (like `nft ct bytes greater 16384 drop` in Exam D1).
+type quotaNet struct {
+	mu       sync.Mutex
+	quota    int
+	flows    map[[2]uint16]int
+	dropped  int
+	prewarms int
+	rotates  int
+	nextPort uint16
+	cliPort  uint16
+	warmPort uint16
+	srvPort  uint16
+	toCli    chan quotaPkt
+	toSrv    chan quotaPkt
+	closed   bool
+	done     chan struct{}
+}
+
+type quotaPkt struct {
+	data []byte
+	from netip.AddrPort
+}
+
+func newQuotaNet(quota int) *quotaNet {
+	return &quotaNet{
+		quota:    quota,
+		flows:    make(map[[2]uint16]int),
+		nextPort: 40000,
+		cliPort:  39999,
+		srvPort:  51820,
+		toCli:    make(chan quotaPkt, 256),
+		toSrv:    make(chan quotaPkt, 256),
+		done:     make(chan struct{}),
+	}
+}
+
+func (q *quotaNet) close() {
+	q.mu.Lock()
+	if !q.closed {
+		q.closed = true
+		close(q.done)
+	}
+	q.mu.Unlock()
+}
+
+type quotaCarrier struct {
+	net    *quotaNet
+	server bool
+}
+
+func (c *quotaCarrier) Open(port uint16) (uint16, error) {
+	if c.server {
+		return c.net.srvPort, nil
+	}
+	return c.net.cliPort, nil
+}
+
+func (c *quotaCarrier) Close() error {
+	c.net.close()
+	return nil
+}
+
+func (c *quotaCarrier) SetMark(uint32) error { return nil }
+func (c *quotaCarrier) BatchSize() int       { return 1 }
+
+func (c *quotaCarrier) Prepare() error {
+	if c.server {
+		return nil
+	}
+	c.net.mu.Lock()
+	defer c.net.mu.Unlock()
+	if c.net.warmPort == 0 {
+		c.net.warmPort = c.net.nextPort
+		c.net.nextPort++
+		c.net.prewarms++
+	}
+	return nil
+}
+
+func (c *quotaCarrier) Activate() error {
+	if c.server {
+		return nil
+	}
+	c.net.mu.Lock()
+	defer c.net.mu.Unlock()
+	if c.net.warmPort != 0 {
+		c.net.cliPort = c.net.warmPort
+		c.net.warmPort = 0
+	} else {
+		c.net.cliPort = c.net.nextPort
+		c.net.nextPort++
+	}
+	c.net.rotates++
+	return nil
+}
+
+func (c *quotaCarrier) Rotate() error { return c.Activate() }
+
+func (c *quotaCarrier) SendTo(pkt []byte, dst netip.AddrPort) error {
+	c.net.mu.Lock()
+	if c.net.closed {
+		c.net.mu.Unlock()
+		return net.ErrClosed
+	}
+	var key [2]uint16
+	var from netip.AddrPort
+	var ch chan quotaPkt
+	if c.server {
+		key = [2]uint16{dst.Port(), c.net.srvPort}
+		from = netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), c.net.srvPort)
+		ch = c.net.toCli
+	} else {
+		key = [2]uint16{c.net.cliPort, dst.Port()}
+		from = netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), c.net.cliPort)
+		ch = c.net.toSrv
+	}
+	if c.net.flows[key]+len(pkt) > c.net.quota {
+		c.net.dropped++
+		c.net.mu.Unlock()
+		return nil
+	}
+	c.net.flows[key] += len(pkt)
+	c.net.mu.Unlock()
+
+	cp := append([]byte(nil), pkt...)
+	select {
+	case ch <- quotaPkt{data: cp, from: from}:
+	case <-c.net.done:
+		return net.ErrClosed
+	}
+	return nil
+}
+
+func (c *quotaCarrier) Receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, error) {
+	ch := c.net.toCli
+	if c.server {
+		ch = c.net.toSrv
+	}
+	select {
+	case p := <-ch:
+		n := copy(bufs[0], p.data)
+		sizes[0] = n
+		eps[0] = &Endpoint{AddrPort: p.from}
+		return 1, nil
+	case <-c.net.done:
+		return 0, net.ErrClosed
+	}
+}
+
+// TestBindUDP16KBQuotaBulkDownload is the regression test for Exam D1 (Bug 3):
+// under a strict 16,384-byte bidirectional per-5-tuple quota, a 200 KB bulk
+// download (server->client heavy, with client ACKs) must complete cleanly
+// without stalling or exceeding the quota on any 5-tuple, even when
+// MaxRotationsPerEpoch is small (4) and traffic runs faster than 50 ms/hop.
+func TestBindUDP16KBQuotaBulkDownload(t *testing.T) {
+	qnet := newQuotaNet(16384)
+	defer qnet.close()
+
+	srvCfg := testBindConfig()
+	srvCfg.Carrier = &quotaCarrier{net: qnet, server: true}
+	srvCfg.VolumeProfile = VolumeProfileConfig{Mode: "unlimited"}
+	srv := NewBind(testSecret(), srvCfg)
+	if _, _, err := srv.Open(qnet.srvPort); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	cliCfg := testBindConfig()
+	cliCfg.Carrier = &quotaCarrier{net: qnet, server: false}
+	cliCfg.SourcePortHopping = true
+	cliCfg.MaxRotationsPerEpoch = 4 // must NOT cap genuine byte-budget rotations
+	cliCfg.VolumeProfile = VolumeProfileConfig{Mode: "unlimited"}
+	cliCfg.Hopping = HoppingSchedule{
+		Mode:        HoppingHybrid,
+		Selection:   SelectEpochDeterministic,
+		IntervalMin: 5 * time.Second,
+		IntervalMax: 10 * time.Second,
+		BytesMin:    8192,
+		BytesMax:    10240,
+	}
+	cli := NewBind(testSecret(), cliCfg)
+	if _, _, err := cli.Open(0); err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	serverEP := &Endpoint{AddrPort: netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), qnet.srvPort)}
+
+	// Track server's latest known client endpoint (simulating WireGuard roaming).
+	var peerMu sync.Mutex
+	var latestClientEP *Endpoint
+	clientReady := make(chan struct{}, 1)
+
+	// Server receive loop: updates roaming endpoint whenever client sends an ACK.
+	srvRecvDone := make(chan struct{})
+	go func() {
+		defer close(srvRecvDone)
+		buf := make([]byte, 4096)
+		sizes := []int{0}
+		eps := []conn.Endpoint{nil}
+		for {
+			n, err := srv.receive([][]byte{buf}, sizes, eps)
+			if err != nil {
+				return
+			}
+			if n == 0 || sizes[0] == 0 {
+				continue
+			}
+			if ep, ok := eps[0].(*Endpoint); ok {
+				peerMu.Lock()
+				first := latestClientEP == nil
+				latestClientEP = ep
+				peerMu.Unlock()
+				if first {
+					clientReady <- struct{}{}
+				}
+			}
+		}
+	}()
+
+	// Client sends initial request to establish the server's peer endpoint.
+	if err := cli.Send([][]byte{[]byte("GET /200kb")}, serverEP); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case <-clientReady:
+	case <-time.After(2 * time.Second):
+		t.Fatal("server never received initial request")
+	}
+
+	const (
+		chunkSize   = 1200
+		totalChunks = 175 // 175 * 1200 B = 210 KB (> 200 KB)
+	)
+
+	// Client receive loop: receives bulk chunks and sends an ACK every 2 chunks
+	// (like TCP delayed ACK), triggering WireGuard roaming after each rotation.
+	var recvBytes atomic.Int64
+	cliDone := make(chan struct{})
+	go func() {
+		defer close(cliDone)
+		buf := make([]byte, 4096)
+		sizes := []int{0}
+		eps := []conn.Endpoint{nil}
+		ack := make([]byte, 64)
+		copy(ack, "ACK")
+		chunks := 0
+		for chunks < totalChunks {
+			n, err := cli.receive([][]byte{buf}, sizes, eps)
+			if err != nil {
+				return
+			}
+			if n == 0 || sizes[0] == 0 {
+				continue
+			}
+			recvBytes.Add(int64(sizes[0]))
+			chunks++
+			if chunks%2 == 0 {
+				if err := cli.Send([][]byte{ack}, serverEP); err != nil {
+					return
+				}
+			}
+		}
+	}()
+
+	// Server blasts 210 KB at high rate (2 chunks per tiny pacing step so ACKs
+	// interleave realistically without stalling).
+	chunk := bytes.Repeat([]byte{0x55}, chunkSize)
+	for i := 0; i < totalChunks; i++ {
+		peerMu.Lock()
+		ep := latestClientEP
+		peerMu.Unlock()
+		if err := srv.Send([][]byte{chunk}, ep); err != nil {
+			t.Fatal(err)
+		}
+		if i%2 == 1 {
+			time.Sleep(time.Millisecond)
+		}
+	}
+
+	select {
+	case <-cliDone:
+	case <-time.After(5 * time.Second):
+		qnet.mu.Lock()
+		dropped, rotates, prewarms := qnet.dropped, qnet.rotates, qnet.prewarms
+		qnet.mu.Unlock()
+		t.Fatalf("200 KB download stalled: got %d/%d bytes (dropped=%d rotates=%d prewarms=%d)",
+			recvBytes.Load(), totalChunks*chunkSize, dropped, rotates, prewarms)
+	}
+
+	qnet.close()
+	<-srvRecvDone
+
+	qnet.mu.Lock()
+	dropped := qnet.dropped
+	rotates := qnet.rotates
+	prewarms := qnet.prewarms
+	maxFlow := 0
+	for _, b := range qnet.flows {
+		if b > maxFlow {
+			maxFlow = b
+		}
+	}
+	qnet.mu.Unlock()
+
+	if dropped != 0 {
+		t.Fatalf("quota dropped %d packets (rotates=%d prewarms=%d maxFlow=%d)", dropped, rotates, prewarms, maxFlow)
+	}
+	if maxFlow > 16384 {
+		t.Fatalf("max flow bytes = %d, exceeds 16384 quota", maxFlow)
+	}
+	if rotates <= cliCfg.MaxRotationsPerEpoch {
+		t.Fatalf("expected >%d byte-budget rotations for 210 KB download, got %d", cliCfg.MaxRotationsPerEpoch, rotates)
+	}
+	if prewarms == 0 {
+		t.Fatal("expected Prepare() pre-warming to run during byte-budget hopping")
 	}
 }

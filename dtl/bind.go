@@ -589,21 +589,18 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	now := b.now()
 	keys := b.cache.currentKeys(now)
 
-	if b.noteEpoch(keys.EpochID) {
+	if b.noteEpoch(keys.EpochID) && !b.usingTCP() {
 		if err := b.getCarrier().Activate(); err != nil {
 			return err
 		}
 		b.markPairRotated()
 		b.beginSlot()
 	}
-	b.maybeRotate(keys)
-	// At half of the byte budget, pre-warm the next socket in the background
-	// of the carrier so the switch costs no socket setup on the hot path.
-	if b.cfg.ByteBudget > 0 && b.cfg.PrewarmRatio > 0 &&
-		b.bytesOnPair.Load() >= uint64(float64(b.cfg.ByteBudget)*b.cfg.PrewarmRatio) {
-		_ = b.getCarrier().Prepare()
+	if !b.usingTCP() {
+		b.maybeRotate(keys)
+		b.maybePrewarm()
+		b.maybeBudgetRotate(keys)
 	}
-	b.maybeBudgetRotate(keys)
 
 	b.lastPeer.Store(e)
 	b.lastSend.Store(now.UnixNano())
@@ -646,6 +643,13 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 			return err
 		}
 		b.bytesOnPair.Add(uint64(len(pkt)))
+		if !b.usingTCP() {
+			b.maybePrewarm()
+			if b.planner.dueBytes(int(b.bytesOnPair.Load())) {
+				b.maybeBudgetRotate(keys)
+				dst = b.sendDestination(e.AddrPort, keys)
+			}
+		}
 	}
 	return nil
 }
@@ -697,6 +701,16 @@ func (b *Bind) receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, er
 		copy(bufs[i], inner)
 		sizes[i] = len(inner)
 		b.markReceived()
+		// On heavy downloads (RX-dominated), pre-warm and proactively rotate
+		// as soon as bidirectional tx+rx bytes cross the budget so the very
+		// next outbound packet/ACK migrates the peer to a fresh 5-tuple before
+		// hitting per-flow byte quotas.
+		if !b.usingTCP() && (b.cfg.SourcePortHopping || b.cfg.PortHopping) {
+			b.maybePrewarm()
+			if b.planner.dueBytes(int(b.bytesOnPair.Load())) {
+				b.maybeBudgetRotate(b.cache.currentKeys(b.now()))
+			}
+		}
 		if b.metrics.degraded() {
 			b.degradeNow()
 		}
@@ -799,6 +813,12 @@ func (b *Bind) tcpOnly() bool {
 	return ok
 }
 
+// usingTCP reports whether the bind is currently operating over a persistent
+// TCP/TLS carrier where UDP port-hopping and byte-budget rotations must not run.
+func (b *Bind) usingTCP() bool {
+	return b.tcpOnly()
+}
+
 // destinationPort picks the peer port for the current disguise: canonical
 // protocols always use their well-known port, everything else uses the
 // hopping pool (with an emergency override after a stall).
@@ -889,15 +909,38 @@ func (b *Bind) degradeNow() {
 	b.rotateAndSwitch(b.cache.currentKeys(b.now()))
 }
 
+// maybePrewarm opens the next UDP socket in the background once bidirectional
+// traffic crosses PrewarmRatio of the active byte budget.
+func (b *Bind) maybePrewarm() {
+	if b.usingTCP() || b.cfg.PrewarmRatio <= 0 {
+		return
+	}
+	threshold := b.planner.byteThreshold()
+	if threshold <= 0 {
+		threshold = b.cfg.ByteBudget
+	}
+	if threshold > 0 && b.bytesOnPair.Load() >= uint64(float64(threshold)*b.cfg.PrewarmRatio) {
+		_ = b.getCarrier().Prepare()
+	}
+}
+
 // maybeBudgetRotate rotates the port pair according to the configured
-// schedule (time, bytes or hybrid).
+// schedule (time, bytes or hybrid). It is a no-op on persistent TCP carriers.
 func (b *Bind) maybeBudgetRotate(keys EpochKeys) {
+	if b.usingTCP() {
+		return
+	}
 	now := b.now()
-	if !b.planner.due(now, int(b.bytesOnPair.Load())) {
+	bytes := int(b.bytesOnPair.Load())
+	byteDue := b.planner.dueBytes(bytes)
+	if !byteDue && !b.planner.due(now, bytes) {
 		return
 	}
 	nano := now.UnixNano()
-	if nano-b.lastBudgetRotate.Load() < int64(time.Duration(b.cfg.ByteBudgetMinIntervalMS)*time.Millisecond) {
+	// Time-based rotations honor ByteBudgetMinIntervalMS to avoid churn,
+	// whereas genuine byte-budget crossings must rotate immediately so a
+	// high-throughput bulk transfer never blows past a per-5-tuple quota.
+	if !byteDue && nano-b.lastBudgetRotate.Load() < int64(time.Duration(b.cfg.ByteBudgetMinIntervalMS)*time.Millisecond) {
 		return
 	}
 	if !b.rotating.CompareAndSwap(false, true) {
