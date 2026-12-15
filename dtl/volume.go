@@ -1,7 +1,10 @@
 package dtl
 
 import (
+	"crypto/rand"
+	"encoding/binary"
 	"math"
+	mrand "math/rand"
 	"sort"
 	"sync"
 	"time"
@@ -86,4 +89,110 @@ func profileForRate(profiles []*TrafficProfile, rate float64, fallback *TrafficP
 	default:
 		return profiles[len(profiles)-1]
 	}
+}
+
+const (
+	// VAD/DTX-like envelope modulation windows so stealth pacing breathes
+	// organically instead of producing a flat constant-rate ceiling.
+	shaperPhaseMin     = 80 * time.Millisecond
+	shaperPhaseMax     = 380 * time.Millisecond
+	shaperMaxLookahead = 200 * time.Millisecond
+	shaperMaxWait      = 250 * time.Millisecond
+)
+
+// volumeShaper applies soft envelope pacing in stealth mode using the active
+// profile's IAT quantiles modulated by randomized VAD/DTX-like phases and
+// per-packet jitter. Unlimited mode leaves shaper nil for zero overhead.
+type volumeShaper struct {
+	mu            sync.Mutex
+	rng           *mrand.Rand
+	nextAllowed   time.Time
+	phaseActive   bool
+	phaseUntil    time.Time
+	envelopeScale float64
+}
+
+func newVolumeShaper() *volumeShaper {
+	var seed [8]byte
+	_, _ = rand.Read(seed[:])
+	return newVolumeShaperSeeded(int64(binary.BigEndian.Uint64(seed[:])))
+}
+
+func newVolumeShaperSeeded(seed int64) *volumeShaper {
+	return &volumeShaper{
+		rng:           mrand.New(mrand.NewSource(seed)),
+		phaseActive:   true,
+		envelopeScale: 1.0,
+	}
+}
+
+// Delay returns how long the caller should wait before sending the next packet
+// at time now so the flow follows prof.IATQuantilesMS with natural jitter and
+// VAD/DTX-like envelope variation. Sparse traffic that already arrives slower
+// than the target IAT gets zero delay.
+func (s *volumeShaper) Delay(prof *TrafficProfile, now time.Time) time.Duration {
+	if s == nil || prof == nil || len(prof.IATQuantilesMS) == 0 {
+		return 0
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
+	if s.phaseUntil.IsZero() || !now.Before(s.phaseUntil) {
+		// Alternate between active talkspurt/burst phases and quieter DTX-like
+		// intervals so the throughput envelope has organic variance.
+		s.phaseActive = s.rng.Float64() < 0.65
+		span := int64(shaperPhaseMax - shaperPhaseMin)
+		s.phaseUntil = now.Add(shaperPhaseMin + time.Duration(s.rng.Int63n(span)))
+		if s.phaseActive {
+			s.envelopeScale = 0.45 + s.rng.Float64()*0.55
+		} else {
+			s.envelopeScale = 0.90 + s.rng.Float64()*0.80
+		}
+	}
+
+	baseMS := s.sampleIATMS(prof.IATQuantilesMS)
+	// Per-packet multiplicative jitter (±30%) eliminates periodic spikes.
+	jitter := 0.70 + s.rng.Float64()*0.60
+	iat := time.Duration(baseMS * s.envelopeScale * jitter * float64(time.Millisecond))
+	if iat < 0 {
+		iat = 0
+	}
+	if iat > shaperMaxWait {
+		iat = shaperMaxWait
+	}
+
+	if s.nextAllowed.IsZero() || !now.Before(s.nextAllowed) {
+		s.nextAllowed = now.Add(iat)
+		return 0
+	}
+	wait := s.nextAllowed.Sub(now)
+	next := s.nextAllowed.Add(iat)
+	maxNext := now.Add(shaperMaxLookahead)
+	if next.After(maxNext) {
+		next = maxNext
+	}
+	s.nextAllowed = next
+	if wait > shaperMaxWait {
+		wait = shaperMaxWait
+	}
+	return wait
+}
+
+// sampleIATMS draws a continuous IAT sample in milliseconds by linearly
+// interpolating between adjacent quantiles. Active phases bias toward the
+// lower quantiles; quiet phases span the full profile range.
+func (s *volumeShaper) sampleIATMS(q []float64) float64 {
+	if len(q) == 1 {
+		return q[0]
+	}
+	hi := len(q) - 1
+	if s.phaseActive && hi > 1 {
+		hi = (len(q) + 1) / 2
+		if hi >= len(q) {
+			hi = len(q) - 1
+		}
+	}
+	idx := s.rng.Intn(hi)
+	frac := s.rng.Float64()
+	return q[idx] + frac*(q[idx+1]-q[idx])
 }

@@ -1,10 +1,15 @@
 package dtl
 
 import (
+	"math"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
+
+	"dementia/conn"
 )
 
 func TestRateMeterEWMA(t *testing.T) {
@@ -113,5 +118,161 @@ mode = "` + mode + `"
 
 	if _, _, err := BindConfigFromTOML(write("turbo")); err == nil {
 		t.Fatal("unknown mode accepted")
+	}
+}
+
+type noopCarrier struct{}
+
+func (noopCarrier) Open(port uint16) (uint16, error)                      { return port, nil }
+func (noopCarrier) Close() error                                          { return nil }
+func (noopCarrier) SetMark(uint32) error                                  { return nil }
+func (noopCarrier) SendTo([]byte, netip.AddrPort) error                   { return nil }
+func (noopCarrier) Receive([][]byte, []int, []conn.Endpoint) (int, error) { return 0, nil }
+func (noopCarrier) BatchSize() int                                        { return 1 }
+func (noopCarrier) Rotate() error                                         { return nil }
+func (noopCarrier) Prepare() error                                        { return nil }
+func (noopCarrier) Activate() error                                       { return nil }
+
+func TestApplyProfilesPopulatesIATQuantiles(t *testing.T) {
+	profiles := map[string]FileProfile{
+		"voice": {
+			SizeQuantiles: map[string]float64{"p50": 120},
+			IATQuantiles:  map[string]float64{"p90": 40.0, "p10": 5.0, "p50": 20.0},
+		},
+	}
+	var cfg BindConfig
+	applyProfiles(&cfg, profiles, "voice", false)
+	if len(cfg.Profile.IATQuantilesMS) != 3 {
+		t.Fatalf("IATQuantilesMS len = %d, want 3", len(cfg.Profile.IATQuantilesMS))
+	}
+	if cfg.Profile.IATQuantilesMS[0] != 5.0 || cfg.Profile.IATQuantilesMS[2] != 40.0 {
+		t.Fatalf("IATQuantilesMS not sorted: %v", cfg.Profile.IATQuantilesMS)
+	}
+	if len(cfg.VolumeProfiles) != 1 || len(cfg.VolumeProfiles[0].IATQuantilesMS) != 3 {
+		t.Fatalf("VolumeProfiles IATQuantilesMS not populated: %+v", cfg.VolumeProfiles)
+	}
+}
+
+func TestVolumeShaperStealthPacesWithVariance(t *testing.T) {
+	prof := &TrafficProfile{
+		Name:           "voice_call",
+		SizeQuantiles:  []int{96, 160, 320},
+		IATQuantilesMS: []float64{2.0, 5.0, 12.0, 25.0, 45.0},
+		MaxPacketSize:  MaxUDPPayload,
+	}
+	shaper := newVolumeShaperSeeded(42)
+
+	// Simulate a sustained burst across multiple VAD/DTX phases.
+	now := time.Unix(1_700_000_000, 0)
+	var delays []float64
+	for i := 0; i < 200; i++ {
+		d := shaper.Delay(prof, now)
+		if i > 0 && d > 0 {
+			delays = append(delays, float64(d)/float64(time.Millisecond))
+		}
+		// Advance clock by the actual delay plus a small processing tick.
+		now = now.Add(d + 200*time.Microsecond)
+	}
+	if len(delays) < 100 {
+		t.Fatalf("expected stealth burst to be paced, got only %d positive delays", len(delays))
+	}
+
+	var sum, sumSq float64
+	minD, maxD := delays[0], delays[0]
+	for _, d := range delays {
+		sum += d
+		sumSq += d * d
+		if d < minD {
+			minD = d
+		}
+		if d > maxD {
+			maxD = d
+		}
+	}
+	mean := sum / float64(len(delays))
+	variance := sumSq/float64(len(delays)) - mean*mean
+	if variance < 0 {
+		variance = 0
+	}
+	stdDev := math.Sqrt(variance)
+	cv := stdDev / mean
+	if cv < 0.15 {
+		t.Fatalf("shaper output is too flat (mean=%.2fms stddev=%.2fms cv=%.3f min=%.2f max=%.2f)",
+			mean, stdDev, cv, minD, maxD)
+	}
+
+	// Sparse traffic arriving well after the IAT envelope must get zero delay.
+	if d := shaper.Delay(prof, now.Add(2*time.Second)); d != 0 {
+		t.Fatalf("sparse packet got delay %v, want 0", d)
+	}
+
+	// Concurrent callers must be race-free.
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			ts := now.Add(3 * time.Second)
+			for i := 0; i < 50; i++ {
+				_ = shaper.Delay(prof, ts)
+				ts = ts.Add(time.Millisecond)
+			}
+		}()
+	}
+	wg.Wait()
+}
+
+func TestVolumeShaperUnlimitedZeroDelay(t *testing.T) {
+	heavyProfile := &TrafficProfile{
+		Name:           "slow_call",
+		SizeQuantiles:  []int{128, 256},
+		IATQuantilesMS: []float64{40.0, 80.0, 120.0},
+		MaxPacketSize:  MaxUDPPayload,
+	}
+	ep := &Endpoint{AddrPort: netip.MustParseAddrPort("127.0.0.1:51820")}
+	payload := make([]byte, 128)
+
+	// Unlimited mode must have zero shaping delay even with a slow profile.
+	unlim := NewBind(testSecret(), BindConfig{
+		Carrier:       noopCarrier{},
+		Profile:       heavyProfile,
+		VolumeProfile: VolumeProfileConfig{Mode: "unlimited"},
+	})
+	if unlim.shaper != nil {
+		t.Fatal("unlimited mode created a non-nil shaper")
+	}
+	start := time.Now()
+	for i := 0; i < 20; i++ {
+		if err := unlim.Send([][]byte{payload}, ep); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if elapsed := time.Since(start); elapsed > 50*time.Millisecond {
+		t.Fatalf("unlimited mode took %v for 20 packets, want ~0 shaping delay", elapsed)
+	}
+
+	// Stealth mode with a fast-ish IAT profile must actually pace a burst.
+	stealthProfile := &TrafficProfile{
+		Name:           "stealth_test",
+		SizeQuantiles:  []int{128, 256},
+		IATQuantilesMS: []float64{3.0, 6.0, 10.0},
+		MaxPacketSize:  MaxUDPPayload,
+	}
+	stealth := NewBind(testSecret(), BindConfig{
+		Carrier:       noopCarrier{},
+		Profile:       stealthProfile,
+		VolumeProfile: VolumeProfileConfig{Mode: "stealth"},
+	})
+	if stealth.shaper == nil {
+		t.Fatal("stealth mode has nil shaper")
+	}
+	start = time.Now()
+	for i := 0; i < 10; i++ {
+		if err := stealth.Send([][]byte{payload}, ep); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if elapsed := time.Since(start); elapsed < 5*time.Millisecond {
+		t.Fatalf("stealth mode burst completed in %v, expected soft pacing delay", elapsed)
 	}
 }

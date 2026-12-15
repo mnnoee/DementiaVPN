@@ -111,6 +111,7 @@ type Bind struct {
 	// volumeProfiles enables volume-aware padding; empty in unlimited mode.
 	volumeProfiles []*TrafficProfile
 	rate           rateMeter
+	shaper         *volumeShaper
 
 	portCounter atomic.Uint64
 
@@ -242,6 +243,10 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 		cfg.VolumeProfiles = nil
 	}
 	sortProfilesBySize(cfg.VolumeProfiles)
+	var shaper *volumeShaper
+	if !cfg.VolumeProfile.Unlimited() {
+		shaper = newVolumeShaper()
+	}
 	if cfg.Epoch.ProfileCount == 0 {
 		cfg.Epoch.ProfileCount = len(disguises)
 	}
@@ -315,6 +320,7 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 		carrier:        carrier,
 		replay:         make(map[replayKey]*replay.Filter),
 		volumeProfiles: cfg.VolumeProfiles,
+		shaper:         shaper,
 	}
 	b.syncCtl = NewSyncController(b.clock, cfg.VRTC.RTTWindowSize, cfg.VRTC.MaxSlewStep)
 	b.nextSyncAt.Store(b.clock.Now().Add(time.Second).UnixNano())
@@ -631,6 +637,11 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 		if err != nil {
 			return err
 		}
+		if b.shaper != nil {
+			if delay := b.shaper.Delay(b.activeTrafficProfile(), time.Now()); delay > 0 {
+				time.Sleep(delay)
+			}
+		}
 		if err := b.getCarrier().SendTo(pkt, dst); err != nil {
 			return err
 		}
@@ -924,6 +935,13 @@ func (b *Bind) beginSlot() {
 	b.slotDisguise.Store(b.activeDisguise.Load())
 }
 
+func (b *Bind) activeTrafficProfile() *TrafficProfile {
+	if len(b.volumeProfiles) > 0 {
+		return profileForRate(b.volumeProfiles, b.rate.snapshot(), b.cfg.Profile)
+	}
+	return b.cfg.Profile
+}
+
 // seal wraps a WireGuard payload into an outer protocol header, an encrypted
 // DTL header, the payload itself and confabulation padding.
 func (b *Bind) seal(keys EpochKeys, seq uint64, flags uint8, payload []byte, init bool) ([]byte, error) {
@@ -940,10 +958,7 @@ func (b *Bind) seal(keys EpochKeys, seq uint64, flags uint8, payload []byte, ini
 			target = m
 		}
 	}
-	prof := b.cfg.Profile
-	if len(b.volumeProfiles) > 0 {
-		prof = profileForRate(b.volumeProfiles, b.rate.snapshot(), b.cfg.Profile)
-	}
+	prof := b.activeTrafficProfile()
 	if prof != nil {
 		if p := prof.PaddedSize(rng, base); p > target {
 			target = p

@@ -174,12 +174,12 @@ func applyProfiles(cfg *BindConfig, profiles map[string]FileProfile, active stri
 		name = names[0]
 		entry = profiles[name]
 	}
-	cfg.Profile = trafficProfileFrom(name, entry.SizeQuantiles)
-	// In stealth mode keep every profile so the size can follow volume.
+	cfg.Profile = trafficProfileFrom(name, entry.SizeQuantiles, entry.IATQuantiles)
+	// In stealth mode keep every profile so the size and pacing envelope can follow volume.
 	cfg.VolumeProfiles = nil
 	if !cfg.VolumeProfile.Unlimited() {
 		for _, n := range names {
-			cfg.VolumeProfiles = append(cfg.VolumeProfiles, trafficProfileFrom(n, profiles[n].SizeQuantiles))
+			cfg.VolumeProfiles = append(cfg.VolumeProfiles, trafficProfileFrom(n, profiles[n].SizeQuantiles, profiles[n].IATQuantiles))
 		}
 		sortProfilesBySize(cfg.VolumeProfiles)
 	}
@@ -199,11 +199,11 @@ func applyProfiles(cfg *BindConfig, profiles map[string]FileProfile, active stri
 	}
 }
 
-// trafficProfileFrom converts a quantile map from the profile database into
-// the padding profile used by the bind.
-func trafficProfileFrom(name string, quantiles map[string]float64) *TrafficProfile {
-	values := make([]int, 0, len(quantiles))
-	for _, v := range quantiles {
+// trafficProfileFrom converts quantile maps from the profile database into
+// the padding and pacing profile used by the bind.
+func trafficProfileFrom(name string, sizeQuantiles, iatQuantiles map[string]float64) *TrafficProfile {
+	values := make([]int, 0, len(sizeQuantiles))
+	for _, v := range sizeQuantiles {
 		if v <= 0 {
 			continue
 		}
@@ -219,10 +219,18 @@ func trafficProfileFrom(name string, quantiles map[string]float64) *TrafficProfi
 			uniq = append(uniq, v)
 		}
 	}
+	iats := make([]float64, 0, len(iatQuantiles))
+	for _, v := range iatQuantiles {
+		if v > 0 {
+			iats = append(iats, v)
+		}
+	}
+	sort.Float64s(iats)
 	return &TrafficProfile{
-		Name:          name,
-		SizeQuantiles: uniq,
-		MaxPacketSize: MaxUDPPayload,
+		Name:           name,
+		SizeQuantiles:  uniq,
+		IATQuantilesMS: iats,
+		MaxPacketSize:  MaxUDPPayload,
 	}
 }
 

@@ -9,12 +9,13 @@ import (
 // instant DPI red flag.
 const MaxUDPPayload = 1472
 
-// TrafficProfile describes the target packet size distribution that padding
-// tries to reproduce. Sizes are the quantile anchors of a real capture.
+// TrafficProfile describes the target packet size and inter-arrival time (IAT)
+// distributions that padding and stealth shaping try to reproduce.
 type TrafficProfile struct {
-	Name          string
-	SizeQuantiles []int
-	MaxPacketSize int
+	Name           string
+	SizeQuantiles  []int
+	IATQuantilesMS []float64
+	MaxPacketSize  int
 }
 
 // DefaultTrafficProfile approximates a voice call: small packets dominate,
