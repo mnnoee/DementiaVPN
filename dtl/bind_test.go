@@ -1560,3 +1560,64 @@ func TestBindUDP16KBQuotaBulkDownload(t *testing.T) {
 		t.Fatal("expected Prepare() pre-warming to run during byte-budget hopping")
 	}
 }
+
+func TestCoverOnlyOneWayFlowSkipsStallRotation(t *testing.T) {
+	cfg := testBindConfig()
+	cfg.PortHopping = true
+	cfg.SourcePortHopping = true
+	cfg.Epoch.BasePort = 20000
+	cfg.Epoch.PortSpan = 100
+	cfg.StallTimeoutMS = 100
+	cfg.StallBytes = 1024
+	b := NewBind(testSecret(), cfg)
+	openTestBind(t, b)
+	keys := b.cache.currentKeys(time.Now())
+	b.recvMark.Store(time.Now().Add(-time.Second).UnixNano())
+	b.sentSinceMark.Store(4096)
+	b.slotSawCover.Store(true)
+	b.slotHasReply.Store(false)
+	b.maybeRotate(keys)
+	if b.lastRotate.Load() != 0 {
+		t.Fatal("cover-only one-way flow triggered emergency stall rotation")
+	}
+	// A real WG payload reply re-enables normal stall detection.
+	b.slotHasReply.Store(true)
+	b.maybeRotate(keys)
+	if b.lastRotate.Load() == 0 {
+		t.Fatal("flow with a WG reply did not rotate on stall")
+	}
+}
+
+func TestAdaptiveQuotaLowByteStallResetsAndRotates(t *testing.T) {
+	cfg := testBindConfig()
+	cfg.PortHopping = true
+	cfg.SourcePortHopping = true
+	cfg.Epoch.BasePort = 20000
+	cfg.Epoch.PortSpan = 100
+	cfg.StallTimeoutMS = 100
+	cfg.Hopping = HoppingSchedule{
+		Mode: HoppingHybrid, Selection: SelectEpochDeterministic,
+		IntervalMin: time.Second, IntervalMax: 90 * time.Second,
+		BytesMin: 128 << 10, BytesMax: 4 << 20,
+		Adaptive: true, QuotaBytesMin: 8192, QuotaBytesMax: 11264,
+		QuotaTriggerMin: 12 << 10, QuotaTriggerMax: 32 << 10, QuotaRecoverAfter: 4,
+	}
+	b := NewBind(testSecret(), cfg)
+	openTestBind(t, b)
+	b.enterQuotaMode(16 << 10)
+	b.adaptive.mu.Lock()
+	b.adaptive.level = 3 // normal-budget recovery probe
+	b.adaptive.mu.Unlock()
+	b.bytesOnPair.Store(4096) // below nominal 12 KiB trigger
+	b.recvMark.Store(time.Now().Add(-200 * time.Millisecond).UnixNano())
+	b.lastSend.Store(time.Now().Add(-200 * time.Millisecond).UnixNano())
+	b.lastRotate.Store(0)
+	b.maybeAdaptiveQuotaStall()
+	st := b.AdaptiveHoppingState()
+	if st.Mode != "quota" || st.Level != 0 {
+		t.Fatalf("low-byte stall did not reset to quota level 0: %+v", st)
+	}
+	if b.lastRotate.Load() == 0 {
+		t.Fatal("low-byte stall did not rotate")
+	}
+}

@@ -135,6 +135,7 @@ func TestTimeSyncExchange(t *testing.T) {
 
 	// Keep the exchange deterministic: no init decoy, no rotation.
 	a.initPending.Store(false)
+	b.initPending.Store(false)
 	a.lastEpoch.Store(a.cache.currentKeys(a.now()).EpochID)
 	a.hasEpoch.Store(true)
 

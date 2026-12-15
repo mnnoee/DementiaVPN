@@ -177,7 +177,7 @@ func (b *Bind) maybeSendTimeSync() {
 	if ep == nil {
 		return
 	}
-	if err := b.sendControl(ep.AddrPort, FlagTimeSyncReq, EncodeTimeSync(now, 0, 0)); err != nil {
+	if err := b.sendControlLocked(ep.AddrPort, FlagTimeSyncReq, EncodeTimeSync(now, 0, 0)); err != nil {
 		return
 	}
 	n := b.syncSamples.Add(1)
@@ -193,14 +193,34 @@ func (b *Bind) maybeSendTimeSync() {
 	b.nextSyncAt.Store(now + int64(delay))
 }
 
-// sendControl seals and sends one control packet through the current slot.
-func (b *Bind) sendControl(addr netip.AddrPort, flags uint8, payload []byte) error {
+// sendControlLocked seals and sends one control packet through the current
+// slot. If the slot has not sent its session-init decoy yet, the decoy goes
+// first on the same 5-tuple. Caller must hold slotMu.
+func (b *Bind) sendControlLocked(addr netip.AddrPort, flags uint8, payload []byte) error {
 	keys := b.cache.currentKeys(b.now())
+	dst := b.sendDestination(addr, keys)
+	c := b.getCarrier()
+	if b.initPending.Swap(false) {
+		initPkt, err := b.seal(keys, b.seq.Add(1)-1, FlagDecoy, nil, true)
+		if err != nil {
+			return err
+		}
+		if err := c.SendTo(initPkt, dst); err != nil {
+			return err
+		}
+	}
 	pkt, err := b.seal(keys, b.seq.Add(1)-1, flags, payload, false)
 	if err != nil {
 		return err
 	}
-	return b.carrier.SendTo(pkt, addr)
+	return c.SendTo(pkt, dst)
+}
+
+// sendControl seals and sends one control packet through the current slot.
+func (b *Bind) sendControl(addr netip.AddrPort, flags uint8, payload []byte) error {
+	b.slotMu.Lock()
+	defer b.slotMu.Unlock()
+	return b.sendControlLocked(addr, flags, payload)
 }
 
 // handleTimeSync serves a request or consumes a response.

@@ -140,10 +140,11 @@ type Bind struct {
 	probeLast   time.Time
 	probeSeq    atomic.Uint64
 
-	lastHandshake atomic.Int64
-	lastSend      atomic.Int64
-	lastPeer      atomic.Pointer[Endpoint]
-	mark          atomic.Uint32
+	lastHandshake  atomic.Int64
+	lastSend       atomic.Int64
+	lastPeer       atomic.Pointer[Endpoint]
+	lastRxEndpoint atomic.Pointer[Endpoint]
+	mark           atomic.Uint32
 	// canonicalPort is the endpoint port from configuration. UDP port hopping
 	// makes WireGuard roam to the hopped source port; the TCP fallback must
 	// dial the configured port instead.
@@ -157,12 +158,16 @@ type Bind struct {
 
 	recvMark           atomic.Int64
 	sentSinceMark      atomic.Uint64
+	slotHasReply       atomic.Bool
+	slotSawCover       atomic.Bool
 	rotationsWithoutRx atomic.Int32
 	portOverride       atomic.Uint64
 	lastRotate         atomic.Int64
 	bytesOnPair        atomic.Uint64
 	lastBudgetRotate   atomic.Int64
 	rotating           atomic.Bool
+	slotMu             sync.Mutex
+	budgetRotateDue    atomic.Bool
 	epochRotations     atomic.Int32
 	rotationEpoch      atomic.Uint64
 	metrics            linkMetrics
@@ -481,6 +486,9 @@ func (b *Bind) probeUDP() bool {
 	}
 	keys := b.cache.currentKeys(b.now())
 	dst := b.probeDestination(ep.AddrPort, keys)
+	if initPkt, err := b.seal(keys, b.seq.Add(1)-1, FlagDecoy, nil, true); err == nil {
+		_, _ = sock.WriteToUDPAddrPort(initPkt, dst)
+	}
 	pkt, err := b.seal(keys, b.seq.Add(1)-1, FlagTimeSyncReq,
 		EncodeTimeSync(b.clock.NowUnixNano(), 0, 0), false)
 	if err != nil {
@@ -541,6 +549,8 @@ func (b *Bind) probeDestination(addr netip.AddrPort, keys EpochKeys) netip.AddrP
 // switchBackToUDP reopens the UDP carrier and closes the TCP one. wg0 keeps
 // running; only the transport under DTL changes.
 func (b *Bind) switchBackToUDP() {
+	b.slotMu.Lock()
+	defer b.slotMu.Unlock()
 	if !b.tcpOnly() {
 		return
 	}
@@ -776,9 +786,21 @@ func (b *Bind) ParseEndpoint(s string) (conn.Endpoint, error) {
 
 // Send wraps every buffer into a DTL packet and writes it to the peer.
 func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
+	b.slotMu.Lock()
+	defer b.slotMu.Unlock()
 	e, ok := ep.(*Endpoint)
 	if !ok {
 		return conn.ErrWrongEndpointType
+	}
+	// On the server, WireGuard's cached peer endpoint may still be the old
+	// source port after the client rotated ports and sent an authenticated
+	// control packet (e.g. time-sync probe) before any inner TCP ACK. Reply
+	// to the latest authenticated client endpoint so downloads do not
+	// deadlock while the endpoint roams.
+	if b.isServerRole() {
+		if rx := b.lastRxEndpoint.Load(); rx != nil && rx.AddrPort.IsValid() {
+			e = rx
+		}
 	}
 	now := b.now()
 	keys := b.cache.currentKeys(now)
@@ -805,6 +827,9 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 		}
 	}
 	if !b.usingTCP() {
+		if b.budgetRotateDue.Swap(false) {
+			b.maybeBudgetRotate(keys)
+		}
 		b.maybeRotate(keys)
 		b.maybePrewarm()
 		b.maybeBudgetRotate(keys)
@@ -970,6 +995,12 @@ func (b *Bind) receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, er
 			sizes[i] = 0
 			continue
 		}
+		b.lastRxEndpoint.Store(&Endpoint{AddrPort: ep.AddrPort, local: ep.local, via: ep.via})
+		if len(inner) > 0 {
+			b.slotHasReply.Store(true)
+		} else {
+			b.slotSawCover.Store(true)
+		}
 		// Remember the transport of the last valid packet from this peer so
 		// replies leave through the same one (dual-listen server).
 		if d, ok := b.getCarrier().(*dualCarrier); ok {
@@ -988,11 +1019,15 @@ func (b *Bind) receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, er
 		if !b.usingTCP() && (b.cfg.SourcePortHopping || b.cfg.PortHopping) {
 			b.maybePrewarm()
 			if b.planner.dueBytes(int(b.bytesOnPair.Load())) {
-				b.maybeBudgetRotate(b.cache.currentKeys(b.now()))
+				// Defer rotation to the next Bind.Send so a new 5-tuple
+				// always starts with its session-init packet first.
+				b.budgetRotateDue.Store(true)
 			}
 		}
 		if b.metrics.degraded() {
+			b.slotMu.Lock()
 			b.degradeNow()
+			b.slotMu.Unlock()
 		}
 	}
 	return n, nil
@@ -1023,6 +1058,8 @@ func (b *Bind) markPairRotated() {
 	b.slotCounter.Add(1)
 	b.initPending.Store(true)
 	b.bytesOnPair.Store(0)
+	b.slotHasReply.Store(false)
+	b.slotSawCover.Store(false)
 }
 
 // setPortOverride remembers an emergency destination port for one epoch.
@@ -1159,6 +1196,13 @@ func (b *Bind) maybeRotate(keys EpochKeys) {
 	if b.sentSinceMark.Load() < uint64(b.cfg.StallBytes) {
 		return
 	}
+	// A one-way media flow may only ever receive cover decoys / control
+	// packets, never a WG payload reply. Treat that as an alive flow and let
+	// the normal time/byte-budget schedule rotate it instead of churning
+	// emergency stall rotations every stall timeout.
+	if b.slotSawCover.Load() && !b.slotHasReply.Load() {
+		return
+	}
 	now := time.Now().UnixNano()
 	if now-b.lastRotate.Load() < int64(timeout) {
 		return
@@ -1180,8 +1224,10 @@ func (b *Bind) maybeRotate(keys EpochKeys) {
 // mimic personality. It returns false if another rotation is in flight.
 func (b *Bind) rotateAndSwitch(keys EpochKeys) bool {
 	// Hard cap per epoch: bounds the number of short-lived 5-tuples, no
-	// matter which trigger (stall watchdog or FSM metrics) asked.
-	if b.rotationEpoch.Load() == keys.EpochID && int(b.epochRotations.Load()) >= b.cfg.MaxRotationsPerEpoch {
+	// matter which trigger (stall watchdog or FSM metrics) asked. In adaptive
+	// quota/expansion mode the cap must not freeze a throttled flow for the
+	// whole (30-90 s) epoch; quota-mode rotations continue until it recovers.
+	if !b.adaptiveQuotaActive() && b.rotationEpoch.Load() == keys.EpochID && int(b.epochRotations.Load()) >= b.cfg.MaxRotationsPerEpoch {
 		return false
 	}
 	if !b.rotating.CompareAndSwap(false, true) {
@@ -1204,6 +1250,32 @@ func (b *Bind) rotateAndSwitch(keys EpochKeys) bool {
 	b.metrics.reset()
 	b.planner.reset(time.Now(), 0)
 	b.rotationsWithoutRx.Add(1)
+	// Immediately announce the fresh source/destination port to the server
+	// with an authenticated time-sync control packet (prefixed by the
+	// session-init decoy on a brand-new 5-tuple). This lets the server send
+	// pending/retransmitted inner data even when the stalled flow has no
+	// outbound application packet queued yet.
+	if !b.usingTCP() {
+		if peer := b.lastPeer.Load(); peer != nil && peer.AddrPort.IsValid() {
+			keys := b.cache.currentKeys(b.now())
+			dst := b.sendDestination(peer.AddrPort, keys)
+			carrier := b.getCarrier()
+			if b.initPending.Swap(false) {
+				if initPkt, err := b.seal(keys, b.seq.Add(1)-1, FlagDecoy, nil, true); err == nil {
+					_ = carrier.SendTo(initPkt, dst)
+				}
+			}
+			// Only send the time-sync probe when VRTC is configured; otherwise
+			// an authenticated init decoy is enough to announce the new port
+			// (and avoids control replies on uninitialized side flows).
+			if b.cfg.VRTC.Enabled {
+				if syncPkt, err := b.seal(keys, b.seq.Add(1)-1, FlagTimeSyncReq,
+					EncodeTimeSync(b.clock.NowUnixNano(), 0, 0), false); err == nil {
+					_ = carrier.SendTo(syncPkt, dst)
+				}
+			}
+		}
+	}
 	return true
 }
 
@@ -1339,11 +1411,6 @@ func (b *Bind) seal(keys EpochKeys, seq uint64, flags uint8, payload []byte, ini
 		if target > b.cfg.MaxPacketSize {
 			target = b.cfg.MaxPacketSize
 		}
-		if al, ok := d.(sizeAligner); ok {
-			if aligned := al.AlignSize(target); aligned <= b.cfg.MaxPacketSize {
-				target = aligned
-			}
-		}
 		if capper, ok := d.(sessionInitCapper); ok {
 			if max := capper.MaxSessionInitSize(); max > 0 && target > max {
 				target = max
@@ -1373,10 +1440,12 @@ func (b *Bind) seal(keys EpochKeys, seq uint64, flags uint8, payload []byte, ini
 		if target > b.cfg.MaxPacketSize {
 			target = b.cfg.MaxPacketSize
 		}
-		if al, ok := d.(sizeAligner); ok {
-			if aligned := al.AlignSize(target); aligned <= b.cfg.MaxPacketSize {
-				target = aligned
-			}
+	}
+	// STUN Message Length must be a multiple of four in every form,
+	// including compact decoys and control packets.
+	if al, ok := d.(sizeAligner); ok {
+		if aligned := al.AlignSize(target); aligned <= b.cfg.MaxPacketSize {
+			target = aligned
 		}
 	}
 	maxTarget := b.cfg.MaxPacketSize
@@ -1423,6 +1492,11 @@ func (b *Bind) seal(keys EpochKeys, seq uint64, flags uint8, payload []byte, ini
 				next := len(pkt) + extra
 				if next > maxTarget {
 					next = maxTarget
+				}
+				if al, ok := d.(sizeAligner); ok {
+					if aligned := al.AlignSize(next); aligned <= maxTarget {
+						next = aligned
+					}
 				}
 				if next <= len(pkt) {
 					return nil, fmt.Errorf("dtl: disguise %s init packet cannot reach Ex1 popcount", d.Name())

@@ -76,6 +76,9 @@ func TestInitPacketGFWPopcountExemption(t *testing.T) {
 				t.Fatalf("disguise %d: init packet popcount %d/%d = %.3f > 3.4",
 					idx, bits, len(pkt), float64(bits)/float64(len(pkt)))
 			}
+			if _, ok := cfg.Disguises[idx].(sizeAligner); ok && len(pkt)%4 != 0 {
+				t.Fatalf("disguise %d: init packet outer len %d not aligned to 4", idx, len(pkt))
+			}
 		}
 	}
 }
@@ -132,6 +135,9 @@ func TestCompactDecoyPackets(t *testing.T) {
 				}
 			} else if len(pkt) != baseLen {
 				t.Fatalf("disguise %d: compact decoy outer len %d != base %d", idx, len(pkt), baseLen)
+			}
+			if _, ok := b.disguises[idx].(sizeAligner); ok && len(pkt)%4 != 0 {
+				t.Fatalf("disguise %d: compact decoy outer len %d not aligned to 4", idx, len(pkt))
 			}
 		}
 	}

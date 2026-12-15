@@ -115,6 +115,11 @@ type adaptiveHoppingState struct {
 	stalls         int
 	transitions    int
 	lastStallBytes int
+	// probeBackoff / quotaStalls grow when an expansion level stalls again
+	// under a persistent 16 KiB quota; they space out subsequent expansions
+	// so repeated inner-TCP losses do not collapse throughput.
+	probeBackoff int
+	quotaStalls  int
 }
 
 // AdaptiveHoppingState is a diagnostic snapshot of the adaptive hopping FSM.
@@ -190,6 +195,12 @@ func (b *Bind) enterQuotaMode(bytes int) bool {
 		return false
 	}
 	b.adaptive.mu.Lock()
+	if b.adaptive.quota {
+		b.adaptive.quotaStalls++
+		if b.adaptive.level >= adaptiveQuotaLevels-1 {
+			b.adaptive.probeBackoff++
+		}
+	}
 	b.adaptive.quota = true
 	b.adaptive.level = 0
 	b.adaptive.successes = 0
@@ -199,6 +210,31 @@ func (b *Bind) enterQuotaMode(bytes int) bool {
 	b.applyAdaptiveScheduleLocked(&b.adaptive)
 	b.adaptive.mu.Unlock()
 	return true
+}
+
+// forceQuotaStall resets the adaptive FSM to quota level 0 on a stall that
+// falls below the nominal 12 KiB trigger window (overhead-heavy outer flows
+// or inner TCP backoff after a drop). It keeps the 8-11 KiB emergency budget
+// active so the next rotation happens before the 16 KiB quota.
+func (b *Bind) forceQuotaStall(bytes int) {
+	if !b.adaptiveAvailable() {
+		return
+	}
+	b.adaptive.mu.Lock()
+	if b.adaptive.quota {
+		b.adaptive.quotaStalls++
+		if b.adaptive.level >= adaptiveQuotaLevels-1 {
+			b.adaptive.probeBackoff++
+		}
+	}
+	b.adaptive.quota = true
+	b.adaptive.level = 0
+	b.adaptive.successes = 0
+	b.adaptive.stalls++
+	b.adaptive.lastStallBytes = bytes
+	b.adaptive.transitions++
+	b.applyAdaptiveScheduleLocked(&b.adaptive)
+	b.adaptive.mu.Unlock()
 }
 
 // noteAdaptiveSuccess records a completed (non-stall) rotation in quota mode
@@ -213,7 +249,22 @@ func (b *Bind) noteAdaptiveSuccess() {
 		return
 	}
 	b.adaptive.successes++
-	if b.adaptive.successes < b.cfg.Hopping.QuotaRecoverAfter {
+	need := b.cfg.Hopping.QuotaRecoverAfter
+	backoff := b.adaptive.quotaStalls
+	if b.adaptive.level == adaptiveQuotaLevels-2 && b.adaptive.probeBackoff > b.adaptive.quotaStalls {
+		backoff = b.adaptive.probeBackoff
+	}
+	if backoff > 0 {
+		mult := 4
+		for i := 1; i < backoff && mult < 1<<20; i++ {
+			mult *= 4
+		}
+		if mult > 1<<20 {
+			mult = 1 << 20
+		}
+		need *= mult
+	}
+	if b.adaptive.successes < need {
 		b.adaptive.mu.Unlock()
 		return
 	}
@@ -228,6 +279,15 @@ func (b *Bind) noteAdaptiveSuccess() {
 	}
 	b.applyAdaptiveScheduleLocked(&b.adaptive)
 	b.adaptive.mu.Unlock()
+}
+
+// adaptiveQuotaActive reports whether the adaptive FSM is currently in
+// quota/expansion mode (where emergency stall rotations must stay available
+// past the normal per-epoch churn cap).
+func (b *Bind) adaptiveQuotaActive() bool {
+	b.adaptive.mu.Lock()
+	defer b.adaptive.mu.Unlock()
+	return b.adaptive.quota
 }
 
 // AdaptiveHoppingState returns a diagnostic snapshot of the adaptive FSM.
@@ -263,7 +323,11 @@ func (b *Bind) maybeAdaptiveQuotaStall() {
 	}
 	s := b.cfg.Hopping
 	bytes := int(b.bytesOnPair.Load())
-	if bytes < s.QuotaTriggerMin || bytes > s.QuotaTriggerMax {
+	inQuota := b.adaptiveQuotaActive()
+	if bytes <= 0 || bytes > s.QuotaTriggerMax {
+		return
+	}
+	if bytes < s.QuotaTriggerMin && !inQuota {
 		return
 	}
 	lastRecv := b.recvMark.Load()
@@ -291,6 +355,13 @@ func (b *Bind) maybeAdaptiveQuotaStall() {
 	}
 	keys := b.cache.currentKeys(b.now())
 	if b.enterQuotaMode(bytes) {
+		b.rotateAndSwitch(keys)
+	} else if b.adaptiveQuotaActive() {
+		// Already in quota/expansion mode (including the normal-budget probe
+		// level): a throttled flow may stall again below the nominal 12 KiB
+		// trigger (overhead-heavy or TCP backoff). Reset expansion straight
+		// to the 8-11 KiB quota budget and rotate.
+		b.forceQuotaStall(bytes)
 		b.rotateAndSwitch(keys)
 	}
 }

@@ -269,26 +269,31 @@ def capture_one(workdir, tag, bench, cls, session, binary_ready=True):
     pct_exec(CT411, "ip link set wg0 mtu 1280")
     wait_seconds(0.4)
     set_route(mode)
-    # warm up the path before opening the capture (established tunnel / verified HTTPS)
-    if mode == "tunnel":
-        warm_tunnel(bench)
-    else:
-        if bench == "tcp":
-            code = pct_exec(CT411, "curl --cacert /root/ca.crt --http2 -sS --max-time 8 --resolve target.home.arpa:443:10.30.2.20 -o /dev/null -w '%{http_code}' https://target.home.arpa/health", check=False).strip()
-            if code != "200":
-                raise RuntimeError(f"direct HTTPS warmup failed: {code}")
-        else:
-            pct_exec(CT411, "timeout 5 sh -c 'ping -c 1 -W 2 10.30.2.20 >/dev/null 2>&1 && echo ok'", check=False)
-    time.sleep(0.8)
+    # Start the capture before warmup so every outer 5-tuple that is still
+    # alive when the workload starts has its session-init packet in this
+    # capture (otherwise a warmup flow rotated on the first workload packet
+    # appears as a mid-stream short-header flow at the capture boundary).
     local_pcap = pcaps / f"{tag}_{bench}_{cls}_s{session}.pcap"
     proc, log = start_tcpdump(local_pcap)
-    seed = 1000 + session * 100 + (0 if bench == "tcp" else 5000)
-    wl_json_remote = f"/root/mlwl_{tag}_{bench}_{cls}_s{session}.json"
-    t0 = time.time()
-    out = workload_remote(bench, seed, wl_json_remote, 45.0)
-    elapsed = round(time.time() - t0, 2)
-    time.sleep(1.0)
-    stop_tcpdump(proc, log)
+    try:
+        if mode == "tunnel":
+            warm_tunnel(bench)
+        else:
+            if bench == "tcp":
+                code = pct_exec(CT411, "curl --cacert /root/ca.crt --http2 -sS --max-time 8 --resolve target.home.arpa:443:10.30.2.20 -o /dev/null -w '%{http_code}' https://target.home.arpa/health", check=False).strip()
+                if code != "200":
+                    raise RuntimeError(f"direct HTTPS warmup failed: {code}")
+            else:
+                pct_exec(CT411, "timeout 5 sh -c 'ping -c 1 -W 2 10.30.2.20 >/dev/null 2>&1 && echo ok'", check=False)
+        time.sleep(0.8)
+        seed = 1000 + session * 100 + (0 if bench == "tcp" else 5000)
+        wl_json_remote = f"/root/mlwl_{tag}_{bench}_{cls}_s{session}.json"
+        t0 = time.time()
+        out = workload_remote(bench, seed, wl_json_remote, 45.0)
+        elapsed = round(time.time() - t0, 2)
+        time.sleep(1.0)
+    finally:
+        stop_tcpdump(proc, log)
     try:
         wl_json = pct_exec(CT411, f"cat {wl_json_remote}")
     except Exception:
@@ -576,18 +581,23 @@ def evaluate_matrix(X, y, sessions, model_name, factory, tag_extra=""):
     cv = binary_metrics(y, oof)
     cv["cv5_roc_auc_folds"] = fold_aucs
     cv["cv5_roc_auc_mean"] = float(np.mean(fold_aucs))
-    # cross-capture session 1 -> session 2 and reverse
+    # cross-capture validation over every ordered pair of captured sessions
+    # (primary metric remains session 1 -> session 2 when both exist).
     cross = {}
-    for train_s, test_s in ((1, 2), (2, 1)):
-        tr = sessions == train_s
-        te = sessions == test_s
-        if tr.sum() == 0 or te.sum() == 0 or len(np.unique(y[te])) < 2 or len(np.unique(y[tr])) < 2:
-            continue
-        m = factory()
-        m.fit(X[tr], y[tr])
-        prob = m.predict_proba(X[te])[:, 1]
-        cross[f"s{train_s}_to_s{test_s}"] = binary_metrics(y[te], prob)
-    primary = cross.get("s1_to_s2", {})
+    sess_ids = sorted(int(v) for v in np.unique(sessions))
+    for train_s in sess_ids:
+        for test_s in sess_ids:
+            if train_s == test_s:
+                continue
+            tr = sessions == train_s
+            te = sessions == test_s
+            if tr.sum() == 0 or te.sum() == 0 or len(np.unique(y[te])) < 2 or len(np.unique(y[tr])) < 2:
+                continue
+            m = factory()
+            m.fit(X[tr], y[tr])
+            prob = m.predict_proba(X[te])[:, 1]
+            cross[f"s{train_s}_to_s{test_s}"] = binary_metrics(y[te], prob)
+    primary = cross.get("s1_to_s2", next(iter(cross.values()), {}))
     return {
         "name": model_name, "cv5": cv, "cv5_roc_auc_mean": cv["cv5_roc_auc_mean"],
         "cross_capture": cross, "cross_capture_primary": primary,
@@ -600,8 +610,16 @@ def evaluate_matrix(X, y, sessions, model_name, factory, tag_extra=""):
 def evaluate_benchmark(workdir, tag, bench):
     outdir = workdir / "metrics"
     outdir.mkdir(exist_ok=True)
+    sess_ids = set()
+    for cls in ("benign", "tunnel"):
+        for p in (workdir / "csv").glob(f"{tag}_{bench}_{cls}_s*.csv"):
+            try:
+                sess_ids.add(int(p.stem.rsplit("_s", 1)[1]))
+            except ValueError:
+                pass
+    session_list = sorted(sess_ids) or [1, 2]
     frames = []
-    for session in (1, 2):
+    for session in session_list:
         for cls in ("benign", "tunnel"):
             frames.append(load_flows(workdir, tag, bench, cls, session))
     data = pd.concat(frames, ignore_index=True, sort=False)
@@ -617,7 +635,7 @@ def evaluate_benchmark(workdir, tag, bench):
                "sessions": {str(s): {"total": int((sessions == s).sum()),
                                      "benign": int(((sessions == s) & (y == 0)).sum()),
                                      "tunnel": int(((sessions == s) & (y == 1)).sum())}
-                            for s in (1, 2)},
+                            for s in session_list},
                "models": {}}
 
     # CICFlowMeter statistical models
@@ -656,7 +674,7 @@ def evaluate_benchmark(workdir, tag, bench):
 
     # FlowPic 2D histogram test (32x32 packet_size x relative_time) -> RF + MLP
     fp_x, fp_y, fp_s = [], [], []
-    for session in (1, 2):
+    for session in session_list:
         for cls, lab in (("benign", 0), ("tunnel", 1)):
             arr = np.load(workdir / "flowpic" / f"{tag}_{bench}_{cls}_s{session}.npy")
             if arr.size == 0:

@@ -55,10 +55,12 @@ func (b *Bind) runBackground(done <-chan struct{}) {
 			}
 			return
 		case <-watchdog.C:
+			b.slotMu.Lock()
 			b.maybeRotate(b.cache.currentKeys(b.now()))
 			b.maybeAdaptiveQuotaStall()
 			b.maybeSendTimeSync()
 			b.maybeFailbackToUDP()
+			b.slotMu.Unlock()
 		case <-decoyC:
 			if !b.isRecentlyActive(b.chaosInterval(rng)) {
 				if ep := b.lastPeer.Load(); ep != nil {
