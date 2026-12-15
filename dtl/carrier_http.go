@@ -21,6 +21,7 @@ import (
 	"net/netip"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -43,6 +44,19 @@ const (
 	httpTokenPrefix   = "dementia-http-v1"
 	httpPollWait      = 500 * time.Millisecond
 	httpStreamWait    = 15 * time.Second
+
+	// Tail control records: on idle close the client sends a zero-length
+	// control frame over the authenticated stream; the server answers with a
+	// burst of tiny valid response chunks (16-19 writes, 60-120 us apart) on
+	// the existing connections. On the wire they become separate 47-94 B
+	// segments in the last FlowPic time bin, mimicking benign end-of-flow
+	// ACK/control packets without extending the idle lifetime or pooling.
+	httpTailGapMin      = 60 * time.Microsecond
+	httpTailGapJitter   = 60 * time.Microsecond
+	httpTailFramesMin   = 16
+	httpTailFramesRand  = 4 // 16..19 frames
+	httpTailRequestWait = 3 * time.Millisecond
+	httpTailCloseWindow = 4 * time.Millisecond
 )
 
 var defaultHTTPProfiles = []string{"splithttp", "grpc", "poll", "websocket"}
@@ -102,6 +116,9 @@ type httpPeerSession struct {
 	active    atomic.Int32
 	lastSeen  atomic.Int64
 	cleanup   *time.Timer
+
+	tailMu sync.Mutex
+	tailCh chan struct{}
 }
 
 func (s *httpPeerSession) touch() { s.lastSeen.Store(time.Now().UnixNano()) }
@@ -127,6 +144,22 @@ func (s *httpPeerSession) leave() {
 
 func (s *httpPeerSession) close() {
 	s.closeOnce.Do(func() { close(s.done) })
+}
+
+func (s *httpPeerSession) signalTail() {
+	s.tailMu.Lock()
+	if s.tailCh != nil {
+		close(s.tailCh)
+		s.tailCh = make(chan struct{})
+	}
+	s.tailMu.Unlock()
+}
+
+func (s *httpPeerSession) tailSignal() <-chan struct{} {
+	s.tailMu.Lock()
+	ch := s.tailCh
+	s.tailMu.Unlock()
+	return ch
 }
 
 // HTTPCarrier implements Carrier over HTTP/HTTPS profiles behind Nginx.
@@ -574,6 +607,7 @@ func (c *HTTPCarrier) getOrCreateSession(sid string) *httpPeerSession {
 		outPrio: make(chan []byte, c.cfg.SendQueueSize),
 		outBulk: make(chan []byte, c.cfg.SendQueueSize),
 		done:    make(chan struct{}),
+		tailCh:  make(chan struct{}),
 	}
 	s.touch()
 	c.sessions[sid] = s
@@ -616,18 +650,28 @@ func (c *HTTPCarrier) enqueueSession(s *httpPeerSession, pkt []byte) {
 // popOutbound collects one batch of framed DTL payloads for a downstream
 // consumer, waiting up to wait for the first packet.
 func (s *httpPeerSession) popOutbound(wait time.Duration, maxBytes int) ([]byte, bool) {
+	buf, _, ok := s.popOutboundEvent(wait, maxBytes, nil)
+	return buf, ok
+}
+
+// popOutboundEvent is popOutbound with an optional tail-signal channel. When
+// the signal fires it returns (nil, true, true) so the caller can emit its
+// small tail control records before continuing to wait.
+func (s *httpPeerSession) popOutboundEvent(wait time.Duration, maxBytes int, tailCh <-chan struct{}) ([]byte, bool, bool) {
 	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	var first []byte
 	select {
 	case <-s.done:
-		return nil, false
+		return nil, false, false
+	case <-tailCh:
+		return nil, true, true
 	case pkt := <-s.outPrio:
 		first = pkt
 	case pkt := <-s.outBulk:
 		first = pkt
 	case <-timer.C:
-		return nil, true // timeout, no data
+		return nil, false, true // timeout, no data
 	}
 	buf := appendDTLFrame(nil, first)
 	count := 1
@@ -640,10 +684,10 @@ func (s *httpPeerSession) popOutbound(wait time.Duration, maxBytes int) ([]byte,
 			buf = appendDTLFrame(buf, pkt)
 			count++
 		default:
-			return buf, true
+			return buf, false, true
 		}
 	}
-	return buf, true
+	return buf, false, true
 }
 
 // --- HTTP server dispatch ---------------------------------------------------
@@ -696,11 +740,30 @@ func enableFullDuplex(w http.ResponseWriter) {
 }
 
 func (c *HTTPCarrier) readBodyFrames(sess *httpPeerSession, body io.Reader) error {
+	return c.readBodyFramesNotify(sess, body, nil, nil)
+}
+
+// readBodyFramesNotify reads DTL frames, invokes onTail on the end-of-session
+// tail control frame, and optionally signals frame activity for handlers.
+func (c *HTTPCarrier) readBodyFramesNotify(sess *httpPeerSession, body io.Reader, activity chan<- struct{}, onTail func()) error {
 	br := bufio.NewReaderSize(body, 32*1024)
 	for {
-		p, err := readDTLFrame(br)
+		p, tail, err := readDTLFrameEvent(br)
 		if err != nil {
 			return err
+		}
+		if tail {
+			sess.signalTail()
+			if onTail != nil {
+				onTail()
+			}
+			continue
+		}
+		if activity != nil {
+			select {
+			case activity <- struct{}{}:
+			default:
+			}
 		}
 		if len(p) > 0 {
 			c.deliver(sess.addr, p, true)
@@ -708,21 +771,174 @@ func (c *HTTPCarrier) readBodyFrames(sess *httpPeerSession, body io.Reader) erro
 	}
 }
 
+// deliverFramesNotify is deliverFrames that also detects a tail-request frame
+// inside a framed batch (gRPC message or WebSocket binary frame).
+func (c *HTTPCarrier) deliverFramesNotify(sess *httpPeerSession, data []byte, onTail func()) {
+	if len(data) == 0 {
+		return
+	}
+	r := bufio.NewReader(bytes.NewReader(data))
+	for {
+		p, tail, err := readDTLFrameEvent(r)
+		if err != nil {
+			return
+		}
+		if tail {
+			sess.signalTail()
+			if onTail != nil {
+				onTail()
+			}
+			continue
+		}
+		if len(p) == 0 {
+			continue
+		}
+		c.deliver(sess.addr, p, true)
+	}
+}
+
+func resetTimerChannel(t *time.Timer, d time.Duration) <-chan time.Time {
+	if !t.Stop() {
+		select {
+		case <-t.C:
+		default:
+		}
+	}
+	t.Reset(d)
+	return t.C
+}
+
+func tailFrameCount(rng *mrand.Rand) int {
+	return httpTailFramesMin + rng.Intn(httpTailFramesRand)
+}
+
+func tailFrameGap(rng *mrand.Rand) time.Duration {
+	return httpTailGapMin + time.Duration(rng.Intn(int(httpTailGapJitter/time.Microsecond)+1))*time.Microsecond
+}
+
+// tailSleep uses a short busy wait: time.Sleep in a container can round up to
+// ~1 ms, spreading a tail burst across several FlowPic time bins.
+func tailSleep(d time.Duration) {
+	deadline := time.Now().Add(d)
+	for time.Now().Before(deadline) {
+		runtime.Gosched()
+	}
+}
+
+func newTailRNG() *mrand.Rand {
+	var seed [8]byte
+	_, _ = rand.Read(seed[:])
+	return mrand.New(mrand.NewSource(int64(binary.BigEndian.Uint64(seed[:]))))
+}
+
+// emitTailSSE writes a short burst of SSE comment lines. Each line is a
+// separate flushed response chunk (a valid HTTP/2 DATA frame behind Nginx),
+// which the client's SSE reader ignores as a comment.
+func emitTailSSE(w http.ResponseWriter, flusher http.Flusher) bool {
+	rng := newTailRNG()
+	count := tailFrameCount(rng)
+	for i := 0; i < count; i++ {
+		if _, err := io.WriteString(w, ":\n\n"); err != nil {
+			return false
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+		if i+1 < count {
+			tailSleep(tailFrameGap(rng))
+		}
+	}
+	return true
+}
+
+// emitTailGRPC writes a few empty gRPC messages. An empty message is a valid
+// 5-byte length-prefixed frame and is ignored by deliverFrames on the client.
+func emitTailGRPC(w http.ResponseWriter, flusher http.Flusher) bool {
+	rng := newTailRNG()
+	count := tailFrameCount(rng)
+	for i := 0; i < count; i++ {
+		if err := writeGRPCMessage(w, nil); err != nil {
+			return false
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+		if i+1 < count {
+			tailSleep(tailFrameGap(rng))
+		}
+	}
+	return true
+}
+
+// emitTailWS writes a few tiny binary WebSocket frames carrying valid DTL
+// padding frames (ignored by readDTLFrame on the client).
+func emitTailWS(conn net.Conn, writeMu *sync.Mutex) bool {
+	rng := newTailRNG()
+	count := tailFrameCount(rng)
+	pad := appendPaddingFrame(nil, 1)
+	for i := 0; i < count; i++ {
+		writeMu.Lock()
+		err := writeWSFrame(conn, 0x2, pad, false)
+		writeMu.Unlock()
+		if err != nil {
+			return false
+		}
+		if i+1 < count {
+			tailSleep(tailFrameGap(rng))
+		}
+	}
+	return true
+}
+
+// emitTailUpload writes a few one-byte chunks into the streaming upload
+// response body. The client discards the upload response body; each flushed
+// chunk becomes a tiny outer DATA record.
+func emitTailUpload(w http.ResponseWriter, flusher http.Flusher) bool {
+	rng := newTailRNG()
+	count := tailFrameCount(rng)
+	for i := 0; i < count; i++ {
+		if _, err := w.Write([]byte{0}); err != nil {
+			return false
+		}
+		if flusher != nil {
+			flusher.Flush()
+		}
+		if i+1 < count {
+			tailSleep(tailFrameGap(rng))
+		}
+	}
+	return true
+}
+
 func (c *HTTPCarrier) handleServerUpload(sess *httpPeerSession, w http.ResponseWriter, r *http.Request) {
 	enableFullDuplex(w)
 	w.Header().Set("Content-Type", "application/octet-stream")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
-	if f, ok := w.(http.Flusher); ok {
-		f.Flush()
+	flusher, _ := w.(http.Flusher)
+	if flusher != nil {
+		flusher.Flush()
 	}
-	_ = c.readBodyFrames(sess, r.Body)
+	// The tail request arrives on this streaming POST just before the client
+	// idle-closes the session: emit tiny response chunks on this connection
+	// and notify the paired SSE stream to emit its own tail records.
+	_ = c.readBodyFramesNotify(sess, r.Body, nil, func() {
+		_ = emitTailUpload(w, flusher)
+	})
 }
 
 func (c *HTTPCarrier) handleServerPollPost(sess *httpPeerSession, w http.ResponseWriter, r *http.Request) {
-	_ = c.readBodyFrames(sess, r.Body)
+	enableFullDuplex(w)
 	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(http.StatusOK)
+	flusher, _ := w.(http.Flusher)
+	if flusher != nil {
+		flusher.Flush()
+	}
+	_ = c.readBodyFramesNotify(sess, r.Body, nil, func() {
+		_ = emitTailUpload(w, flusher)
+	})
 }
 
 func (c *HTTPCarrier) handleServerPollGet(sess *httpPeerSession, w http.ResponseWriter, r *http.Request) {
@@ -751,10 +967,20 @@ func (c *HTTPCarrier) handleServerSSE(sess *httpPeerSession, w http.ResponseWrit
 		flusher.Flush()
 	}
 	ctx := r.Context()
+	tailCh := sess.tailSignal()
+	tailSent := false
 	for {
-		buf, ok := sess.popOutbound(httpStreamWait, 64*1024)
+		buf, tail, ok := sess.popOutboundEvent(httpStreamWait, 64*1024, tailCh)
 		if !ok {
 			return
+		}
+		if tail && !tailSent {
+			tailSent = true
+			tailCh = nil
+			if !emitTailSSE(w, flusher) {
+				return
+			}
+			continue
 		}
 		select {
 		case <-ctx.Done():
@@ -835,13 +1061,23 @@ func (c *HTTPCarrier) handleServerGRPC(sess *httpPeerSession, w http.ResponseWri
 			if err != nil {
 				return
 			}
-			c.deliverFrames(sess.addr, msg)
+			c.deliverFramesNotify(sess, msg, nil)
 		}
 	}()
+	tailCh := sess.tailSignal()
+	tailSent := false
 	for {
-		buf, ok := sess.popOutbound(httpStreamWait, 64*1024)
+		buf, tail, ok := sess.popOutboundEvent(httpStreamWait, 64*1024, tailCh)
 		if !ok {
 			break
+		}
+		if tail && !tailSent {
+			tailSent = true
+			tailCh = nil
+			if !emitTailGRPC(w, flusher) {
+				goto done
+			}
+			continue
 		}
 		select {
 		case <-ctx.Done():
@@ -887,6 +1123,9 @@ func writeWSFrame(w io.Writer, opcode byte, payload []byte, mask bool) error {
 		binary.BigEndian.PutUint64(hdr[2:10], uint64(n))
 		idx = 10
 	}
+	// Build the complete frame in one buffer and issue a single Write: two
+	// writes (header then payload) split small control frames into tiny
+	// TLS/TCP segments, inflating the outer packet histogram.
 	if mask {
 		hdr[1] |= 0x80
 		var key [4]byte
@@ -895,24 +1134,23 @@ func writeWSFrame(w io.Writer, opcode byte, payload []byte, mask bool) error {
 		}
 		copy(hdr[idx:idx+4], key[:])
 		idx += 4
-		out := make([]byte, n)
+		frame := make([]byte, idx+n)
+		copy(frame, hdr[:idx])
 		for i := range payload {
-			out[i] = payload[i] ^ key[i%4]
+			frame[idx+i] = payload[i] ^ key[i%4]
 		}
-		if _, err := w.Write(hdr[:idx]); err != nil {
-			return err
-		}
-		_, err := w.Write(out)
+		_, err := w.Write(frame)
 		return err
 	}
-	if _, err := w.Write(hdr[:idx]); err != nil {
+	if n == 0 {
+		_, err := w.Write(hdr[:idx])
 		return err
 	}
-	if n > 0 {
-		_, err := w.Write(payload)
-		return err
-	}
-	return nil
+	frame := make([]byte, idx+n)
+	copy(frame, hdr[:idx])
+	copy(frame[idx:], payload)
+	_, err := w.Write(frame)
+	return err
 }
 
 func readWSFrame(r *bufio.Reader) (opcode byte, payload []byte, err error) {
@@ -993,7 +1231,7 @@ func (c *HTTPCarrier) handleServerWS(sess *httpPeerSession, w http.ResponseWrite
 			}
 			switch op {
 			case 0x1, 0x2:
-				c.deliverFrames(sess.addr, payload)
+				c.deliverFramesNotify(sess, payload, nil)
 			case 0x8:
 				return
 			case 0x9:
@@ -1003,12 +1241,24 @@ func (c *HTTPCarrier) handleServerWS(sess *httpPeerSession, w http.ResponseWrite
 			}
 		}
 	}()
+	tailCh := sess.tailSignal()
+	tailSent := false
 	for {
-		buf, ok := sess.popOutbound(httpStreamWait, 64*1024)
+		buf, tail, ok := sess.popOutboundEvent(httpStreamWait, 64*1024, tailCh)
 		if !ok {
 			conn.Close()
 			<-done
 			return
+		}
+		if tail && !tailSent {
+			tailSent = true
+			tailCh = nil
+			if !emitTailWS(conn, &writeMu) {
+				conn.Close()
+				<-done
+				return
+			}
+			continue
 		}
 		select {
 		case <-r.Context().Done():
@@ -1091,9 +1341,45 @@ type httpClientPeer struct {
 	wsWin        chan struct{}
 	ready        chan error
 	lastActivity atomic.Int64
+	// rotateOnClose advances the profile and dial-target pool when a
+	// transport error (for example an injected TCP RST) tears down the peer.
+	rotateOnClose atomic.Bool
+
+	tailMu sync.Mutex
+	tailFn func() error
 }
 
 func (p *httpClientPeer) touch() { p.lastActivity.Store(time.Now().UnixNano()) }
+
+func (p *httpClientPeer) setTailFn(fn func() error) {
+	p.tailMu.Lock()
+	p.tailFn = fn
+	p.tailMu.Unlock()
+}
+
+// requestTail asks the server (over the existing authenticated stream) to
+// emit its tiny end-of-session control records, then waits briefly so they
+// reach the wire before the idle-close FIN.
+func (p *httpClientPeer) requestTail() {
+	p.tailMu.Lock()
+	fn := p.tailFn
+	p.tailMu.Unlock()
+	if fn == nil {
+		return
+	}
+	done := make(chan struct{})
+	go func() {
+		_ = fn()
+		close(done)
+	}()
+	timer := time.NewTimer(httpTailRequestWait)
+	defer timer.Stop()
+	select {
+	case <-done:
+	case <-timer.C:
+	case <-p.done:
+	}
+}
 
 // watchIdle closes a client HTTP session after it has been idle for the
 // sampled window, producing natural short-lived connections between user
@@ -1113,10 +1399,19 @@ func (p *httpClientPeer) watchIdle(idle time.Duration) {
 		}
 		last := time.Unix(0, p.lastActivity.Load())
 		if time.Since(last) >= idle {
-			p.close()
-			return
+			p.requestTail()
+			time.Sleep(httpTailCloseWindow)
+			if time.Since(time.Unix(0, p.lastActivity.Load())) >= idle {
+				p.close()
+				return
+			}
 		}
 	}
+}
+
+func (p *httpClientPeer) closeReconnect() {
+	p.rotateOnClose.Store(true)
+	p.close()
 }
 
 func (p *httpClientPeer) close() {
@@ -1143,11 +1438,20 @@ func (p *httpClientPeer) close() {
 		for _, c := range conns {
 			_ = c.Close()
 		}
+		removed := false
 		p.carrier.mu.Lock()
 		if p.carrier.peers[p.addr] == p {
 			delete(p.carrier.peers, p.addr)
+			removed = true
 		}
 		p.carrier.mu.Unlock()
+		if removed && p.rotateOnClose.Load() && p.carrier.cfg.Role == "client" {
+			// A failed outer connection must not stick to the same profile
+			// or server IP until the next epoch: advance both pools now so
+			// the next WireGuard packet dials a fresh path.
+			p.carrier.profileIndex.Add(1)
+			p.carrier.dialIndex.Add(1)
+		}
 	})
 }
 
@@ -1253,6 +1557,138 @@ func (c *HTTPCarrier) dialUTLS(ctx context.Context, target netip.AddrPort, alpn 
 	return uconn, nil
 }
 
+// coalescingConn buffers small encrypted TLS writes for a short randomized
+// window and flushes them as one TCP write. Go's HTTP/2 client emits separate
+// WINDOW_UPDATE/PING/HEADERS records (30-50 B) during bulk downloads; coalescing
+// them keeps outer TCP/Nagle/PSH packet counts closer to benign HTTPS flows.
+type coalescingConn struct {
+	net.Conn
+	mu        sync.Mutex
+	buf       []byte
+	timer     *time.Timer
+	closed    bool
+	err       error
+	rng       *mrand.Rand
+	threshold int
+}
+
+const (
+	httpCoalesceThreshold = 512
+	httpCoalesceMinDelay  = 500 * time.Microsecond
+	httpCoalesceMaxDelay  = 2 * time.Millisecond
+)
+
+func newCoalescingConn(conn net.Conn) *coalescingConn {
+	return &coalescingConn{
+		Conn:      conn,
+		rng:       newPeerRNG(),
+		threshold: httpCoalesceThreshold,
+	}
+}
+
+func (c *coalescingConn) ConnectionState() tls.ConnectionState {
+	if cs, ok := c.Conn.(interface{ ConnectionState() tls.ConnectionState }); ok {
+		return cs.ConnectionState()
+	}
+	return tls.ConnectionState{}
+}
+
+func (c *coalescingConn) rawWriteLocked(data []byte) error {
+	if len(data) == 0 {
+		return nil
+	}
+	for len(data) > 0 {
+		n, err := c.Conn.Write(data)
+		if err != nil {
+			c.err = err
+			_ = c.Conn.Close()
+			return err
+		}
+		data = data[n:]
+	}
+	return nil
+}
+
+func (c *coalescingConn) flushPendingLocked() error {
+	pending := c.buf
+	c.buf = nil
+	if c.timer != nil {
+		c.timer.Stop()
+		c.timer = nil
+	}
+	if c.err != nil {
+		return c.err
+	}
+	if len(pending) == 0 {
+		return nil
+	}
+	return c.rawWriteLocked(pending)
+}
+
+func (c *coalescingConn) scheduleFlushLocked() {
+	if c.timer != nil {
+		return
+	}
+	delay := httpCoalesceMinDelay
+	if c.rng != nil {
+		delay = sampleLognormalDuration(c.rng, httpCoalesceMinDelay, httpCoalesceMaxDelay)
+	}
+	c.timer = time.AfterFunc(delay, func() {
+		c.mu.Lock()
+		defer c.mu.Unlock()
+		if c.closed {
+			return
+		}
+		_ = c.flushPendingLocked()
+	})
+}
+
+func (c *coalescingConn) Write(p []byte) (int, error) {
+	if len(p) == 0 {
+		return 0, nil
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.err != nil {
+		return 0, c.err
+	}
+	if c.closed {
+		return 0, net.ErrClosed
+	}
+	if len(p) >= c.threshold || len(c.buf)+len(p) >= c.threshold {
+		if len(c.buf) > 0 {
+			c.buf = append(c.buf, p...)
+			if err := c.flushPendingLocked(); err != nil {
+				return 0, err
+			}
+			return len(p), nil
+		}
+		if err := c.rawWriteLocked(p); err != nil {
+			return 0, err
+		}
+		return len(p), nil
+	}
+	c.buf = append(c.buf, p...)
+	c.scheduleFlushLocked()
+	return len(p), nil
+}
+
+func (c *coalescingConn) Close() error {
+	c.mu.Lock()
+	if c.closed {
+		c.mu.Unlock()
+		return nil
+	}
+	c.closed = true
+	_ = c.flushPendingLocked()
+	c.mu.Unlock()
+	return c.Conn.Close()
+}
+
+func (c *coalescingConn) Read(p []byte) (int, error) {
+	return c.Conn.Read(p)
+}
+
 func (c *HTTPCarrier) newTransportForPeer(p *httpClientPeer, alpn []string) *http.Transport {
 	tr := &http.Transport{
 		ForceAttemptHTTP2:   true,
@@ -1266,11 +1702,12 @@ func (c *HTTPCarrier) newTransportForPeer(p *httpClientPeer, alpn []string) *htt
 			if err != nil {
 				return nil, err
 			}
-			if err := p.trackConn(uconn); err != nil {
+			rawConn := net.Conn(&utlsConnAdapter{uconn})
+			if err := p.trackConn(rawConn); err != nil {
 				_ = uconn.Close()
 				return nil, err
 			}
-			return &utlsConnAdapter{uconn}, nil
+			return newCoalescingConn(rawConn), nil
 		},
 	}
 	p.connMu.Lock()
@@ -1376,13 +1813,13 @@ func (c *HTTPCarrier) peerFor(addr netip.AddrPort) (*httpClientPeer, error) {
 
 // flushDelay returns a randomized small-batch flush delay for HTTP profiles.
 func (p *httpClientPeer) flushDelay() time.Duration {
-	return sampleLognormalDuration(p.rng, time.Millisecond, 12*time.Millisecond)
+	return sampleLognormalDuration(p.rng, 2*time.Millisecond, 18*time.Millisecond)
 }
 
 // coalesceTarget returns a heavy-tailed plaintext coalescing target per flush
-// (2-32 KiB), widening bursts while keeping A5-style variability.
+// (4-32 KiB), widening bursts while keeping A5-style variability.
 func (p *httpClientPeer) coalesceTarget() int {
-	return sampleLognormalInt(p.rng, 2048, 32*1024)
+	return sampleLognormalInt(p.rng, 4096, 32*1024)
 }
 
 // sampleLifetime returns a lognormal connection lifetime in the configured
@@ -1456,7 +1893,7 @@ func (c *HTTPCarrier) runSplitHTTP(ctx context.Context, p *httpClientPeer) {
 	go func() {
 		cookie, err := c.cookieHeader(p, http.MethodGet, c.cfg.PathStream)
 		if err != nil {
-			p.close()
+			p.closeReconnect()
 			return
 		}
 		req, _ := http.NewRequestWithContext(ctx, http.MethodGet, c.makeURL(p, c.cfg.PathStream), nil)
@@ -1465,19 +1902,19 @@ func (c *HTTPCarrier) runSplitHTTP(ctx context.Context, p *httpClientPeer) {
 		req.Header.Set("Cookie", cookie)
 		resp, err := client.Do(req)
 		if err != nil {
-			p.close()
+			p.closeReconnect()
 			return
 		}
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			p.close()
+			p.closeReconnect()
 			return
 		}
 		br := bufio.NewReaderSize(resp.Body, 64*1024)
 		for {
 			line, err := br.ReadString('\n')
 			if err != nil {
-				p.close()
+				p.closeReconnect()
 				return
 			}
 			if strings.HasPrefix(line, "data: ") {
@@ -1492,10 +1929,14 @@ func (c *HTTPCarrier) runSplitHTTP(ctx context.Context, p *httpClientPeer) {
 	}()
 	// Upstream streaming POST.
 	pr, pw := io.Pipe()
+	p.setTailFn(func() error {
+		_, err := pw.Write(appendTailRequestFrame(nil))
+		return err
+	})
 	cookie, err := c.cookieHeader(p, http.MethodPost, c.cfg.PathUpload)
 	if err != nil {
 		p.ready <- err
-		p.close()
+		p.closeReconnect()
 		return
 	}
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, c.makeURL(p, c.cfg.PathUpload), pr)
@@ -1511,13 +1952,13 @@ func (c *HTTPCarrier) runSplitHTTP(ctx context.Context, p *httpClientPeer) {
 		respCh <- nil
 		_, _ = io.Copy(io.Discard, resp.Body)
 		resp.Body.Close()
-		p.close()
+		p.closeReconnect()
 	}()
 	select {
 	case err := <-respCh:
 		if err != nil {
 			p.ready <- err
-			p.close()
+			p.closeReconnect()
 			return
 		}
 		p.ready <- nil
@@ -1537,7 +1978,7 @@ func (c *HTTPCarrier) runSplitHTTP(ctx context.Context, p *httpClientPeer) {
 			return true
 		}
 		if _, err := pw.Write(pending); err != nil {
-			p.close()
+			p.closeReconnect()
 			return false
 		}
 		pending = pending[:0]
@@ -1586,6 +2027,24 @@ func (c *HTTPCarrier) runSplitHTTP(ctx context.Context, p *httpClientPeer) {
 
 func (c *HTTPCarrier) runPoll(ctx context.Context, p *httpClientPeer) {
 	client, _ := c.newPeerClient(p, "poll")
+	p.setTailFn(func() error {
+		cookie, err := c.cookieHeader(p, http.MethodPost, c.cfg.PathUpload)
+		if err != nil {
+			return err
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.makeURL(p, c.cfg.PathUpload+"?mode=poll"), bytes.NewReader(appendTailRequestFrame(nil)))
+		if err != nil {
+			return err
+		}
+		req.Header.Set("Content-Type", "application/octet-stream")
+		req.Header.Set("Cookie", cookie)
+		resp, err := client.Do(req)
+		if err != nil {
+			return err
+		}
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return resp.Body.Close()
+	})
 	p.ready <- nil
 	// Upstream loop: batch queued frames and POST them.
 	go func() {
@@ -1600,7 +2059,7 @@ func (c *HTTPCarrier) runPoll(ctx context.Context, p *httpClientPeer) {
 			path := c.cfg.PathUpload + "?mode=poll"
 			cookie, err := c.cookieHeader(p, http.MethodPost, c.cfg.PathUpload)
 			if err != nil {
-				p.close()
+				p.closeReconnect()
 				return
 			}
 			req, _ := http.NewRequestWithContext(ctx, http.MethodPost, c.makeURL(p, path), bytes.NewReader(buf))
@@ -1608,7 +2067,7 @@ func (c *HTTPCarrier) runPoll(ctx context.Context, p *httpClientPeer) {
 			req.Header.Set("Cookie", cookie)
 			resp, err := client.Do(req)
 			if err != nil {
-				p.close()
+				p.closeReconnect()
 				return
 			}
 			_, _ = io.Copy(io.Discard, resp.Body)
@@ -1628,7 +2087,7 @@ func (c *HTTPCarrier) runPoll(ctx context.Context, p *httpClientPeer) {
 			path := c.cfg.PathEvents + "?mode=poll"
 			cookie, err := c.cookieHeader(p, http.MethodGet, c.cfg.PathEvents)
 			if err != nil {
-				p.close()
+				p.closeReconnect()
 				return
 			}
 			req, _ := http.NewRequestWithContext(ctx, http.MethodGet, c.makeURL(p, path), nil)
@@ -1636,13 +2095,13 @@ func (c *HTTPCarrier) runPoll(ctx context.Context, p *httpClientPeer) {
 			req.Header.Set("Cookie", cookie)
 			resp, err := client.Do(req)
 			if err != nil {
-				p.close()
+				p.closeReconnect()
 				return
 			}
 			body, _ := io.ReadAll(resp.Body)
 			resp.Body.Close()
 			if resp.StatusCode != http.StatusOK {
-				p.close()
+				p.closeReconnect()
 				return
 			}
 			if len(body) > 0 {
@@ -1655,10 +2114,19 @@ func (c *HTTPCarrier) runPoll(ctx context.Context, p *httpClientPeer) {
 func (c *HTTPCarrier) runGRPC(ctx context.Context, p *httpClientPeer) {
 	client, _ := c.newPeerClient(p, "grpc")
 	pr, pw := io.Pipe()
+	p.setTailFn(func() error {
+		var msg []byte
+		msg = append(msg, 0)
+		tailFrame := appendTailRequestFrame(nil)
+		msg = binary.BigEndian.AppendUint32(msg, uint32(len(tailFrame)))
+		msg = append(msg, tailFrame...)
+		_, err := pw.Write(msg)
+		return err
+	})
 	cookie, err := c.cookieHeader(p, http.MethodPost, c.cfg.PathStream)
 	if err != nil {
 		p.ready <- err
-		p.close()
+		p.closeReconnect()
 		return
 	}
 	req, _ := http.NewRequestWithContext(ctx, http.MethodPost, c.makeURL(p, c.cfg.PathStream), pr)
@@ -1676,14 +2144,14 @@ func (c *HTTPCarrier) runGRPC(ctx context.Context, p *httpClientPeer) {
 		respCh <- nil
 		defer resp.Body.Close()
 		if resp.StatusCode != http.StatusOK {
-			p.close()
+			p.closeReconnect()
 			return
 		}
 		br := bufio.NewReaderSize(resp.Body, 64*1024)
 		for {
 			msg, err := readGRPCMessage(br)
 			if err != nil {
-				p.close()
+				p.closeReconnect()
 				return
 			}
 			c.deliverFrames(p.addr, msg)
@@ -1693,7 +2161,7 @@ func (c *HTTPCarrier) runGRPC(ctx context.Context, p *httpClientPeer) {
 	case err := <-respCh:
 		if err != nil {
 			p.ready <- err
-			p.close()
+			p.closeReconnect()
 			return
 		}
 		p.ready <- nil
@@ -1716,7 +2184,7 @@ func (c *HTTPCarrier) runGRPC(ctx context.Context, p *httpClientPeer) {
 		msg = binary.BigEndian.AppendUint32(msg, uint32(len(pending)))
 		msg = append(msg, pending...)
 		if _, err := pw.Write(msg); err != nil {
-			p.close()
+			p.closeReconnect()
 			return false
 		}
 		pending = pending[:0]
@@ -1823,12 +2291,22 @@ func (c *HTTPCarrier) startWebSocket(ctx context.Context, p *httpClientPeer) err
 		uconn.Close()
 		return errors.New("dtl: invalid Sec-WebSocket-Accept")
 	}
-	p.wsConn = uconn
+	wsConn := net.Conn(newCoalescingConn(&utlsConnAdapter{uconn}))
+	if err := p.trackConn(wsConn); err != nil {
+		uconn.Close()
+		return err
+	}
+	p.wsConn = wsConn
 	var writeMu sync.Mutex
+	p.setTailFn(func() error {
+		writeMu.Lock()
+		defer writeMu.Unlock()
+		return writeWSFrame(wsConn, 0x2, appendTailRequestFrame(nil), true)
+	})
 	p.ready <- nil
 	// Reader.
 	go func() {
-		defer p.close()
+		defer p.closeReconnect()
 		for {
 			op, payload, err := readWSFrame(br)
 			if err != nil {
@@ -1841,14 +2319,14 @@ func (c *HTTPCarrier) startWebSocket(ctx context.Context, p *httpClientPeer) err
 				return
 			case 0x9:
 				writeMu.Lock()
-				_ = writeWSFrame(uconn, 0xA, payload, true)
+				_ = writeWSFrame(wsConn, 0xA, payload, true)
 				writeMu.Unlock()
 			}
 		}
 	}()
 	// Writer.
 	go func() {
-		defer p.close()
+		defer p.closeReconnect()
 		for {
 			buf, ok := p.nextBatch(p.flushDelay(), p.coalesceTarget(), false)
 			if !ok {
@@ -1858,7 +2336,7 @@ func (c *HTTPCarrier) startWebSocket(ctx context.Context, p *httpClientPeer) err
 				continue
 			}
 			writeMu.Lock()
-			err := writeWSFrame(uconn, 0x2, buf, true)
+			err := writeWSFrame(wsConn, 0x2, buf, true)
 			writeMu.Unlock()
 			if err != nil {
 				return

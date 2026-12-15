@@ -119,6 +119,9 @@ const (
 	tcpRecordJitter = 0
 	// tcpFramePadding marks a padding frame: length | 0x8000, then padding.
 	tcpFramePadding = 0x8000
+	// tcpFrameTailRequest is a zero-length control frame asking the HTTP
+	// carrier server to emit its natural end-of-session tail control records.
+	tcpFrameTailRequest = 0x4000
 	// tcpPriorityMaxBytes is the maximum DTL frame size routed to the
 	// interactive/control priority queue (ICMP, DNS, WG handshakes/keepalives,
 	// RTP voice, TCP ACKs). Larger frames use the bulk queue so heavy downloads
@@ -399,27 +402,83 @@ type clientHelloInfo struct {
 	sessionID []byte
 }
 
-// readClientHello reads the first TLS record and parses it as a ClientHello.
+const (
+	maxTLSRecordLen       = 16384 + 2048
+	maxClientHelloRecord  = 64 * 1024
+	maxClientHelloRecords = 32
+)
+
+// readClientHello reads a ClientHello handshake, including one split across
+// many TCP segments or (valid but uncommon) several TLS handshake records.
 // It always returns every byte read so the fallback can replay them verbatim.
+// Malformed or truncated input returns promptly without waiting for extra
+// records; the caller's read deadline bounds slow-drip probes.
 func readClientHello(conn net.Conn) ([]byte, clientHelloInfo, bool) {
 	var buffered []byte
-	head := make([]byte, 5)
-	n, err := io.ReadFull(conn, head)
-	buffered = append(buffered, head[:n]...)
-	if err != nil {
+	readRecord := func() ([]byte, bool) {
+		var hdr [5]byte
+		n, err := io.ReadFull(conn, hdr[:])
+		buffered = append(buffered, hdr[:n]...)
+		if err != nil {
+			return nil, false
+		}
+		if hdr[0] != 22 { // handshake
+			return nil, false
+		}
+		length := int(binary.BigEndian.Uint16(hdr[3:5]))
+		if length <= 0 || length > maxTLSRecordLen {
+			return nil, false
+		}
+		body := make([]byte, length)
+		n, err = io.ReadFull(conn, body)
+		buffered = append(buffered, body[:n]...)
+		if err != nil {
+			return nil, false
+		}
+		return body, true
+	}
+	rec, ok := readRecord()
+	if !ok || len(rec) < 4 {
 		return buffered, clientHelloInfo{}, false
 	}
-	if head[0] != 22 { // handshake
-		return buffered, clientHelloInfo{}, false
+	// Handshake header is 1 byte type + 3-byte length. TLS allows a handshake
+	// message to span consecutive handshake records; collect payload records
+	// until the declared ClientHello length is present.
+	handshake := append([]byte(nil), rec...)
+	for records := 1; ; records++ {
+		if len(handshake) >= 4 {
+			if handshake[0] != 1 {
+				return buffered, clientHelloInfo{}, false
+			}
+			hsLen := int(handshake[1])<<16 | int(handshake[2])<<8 | int(handshake[3])
+			if hsLen <= 0 || hsLen > maxClientHelloRecord {
+				return buffered, clientHelloInfo{}, false
+			}
+			if len(handshake) >= 4+hsLen {
+				handshake = handshake[:4+hsLen]
+				break
+			}
+		}
+		if records >= maxClientHelloRecords || len(buffered) >= maxClientHelloRecord+maxClientHelloRecords*5 {
+			return buffered, clientHelloInfo{}, false
+		}
+		next, ok := readRecord()
+		if !ok || len(next) == 0 {
+			return buffered, clientHelloInfo{}, false
+		}
+		handshake = append(handshake, next...)
+		if len(handshake) > maxClientHelloRecord+4 {
+			return buffered, clientHelloInfo{}, false
+		}
 	}
-	length := int(binary.BigEndian.Uint16(head[3:5]))
-	body := make([]byte, length)
-	n, err = io.ReadFull(conn, body)
-	buffered = append(buffered, body[:n]...)
-	if err != nil {
-		return buffered, clientHelloInfo{}, false
-	}
-	info, ok := parseClientHello(buffered)
+	// parseClientHello expects the conventional single-record layout; feed it
+	// the reassembled handshake bytes with a synthesized record header.
+	synth := make([]byte, 5+len(handshake))
+	synth[0] = 22
+	synth[1], synth[2] = 3, 1
+	binary.BigEndian.PutUint16(synth[3:5], uint16(len(handshake)))
+	copy(synth[5:], handshake)
+	info, ok := parseClientHello(synth)
 	return buffered, info, ok
 }
 
@@ -851,6 +910,13 @@ func appendPaddingFrame(dst []byte, n int) []byte {
 	return dst
 }
 
+// appendTailRequestFrame appends a zero-length control frame that tells the
+// HTTP carrier server the client is about to close its idle session and wants
+// a short burst of small tail control records on the existing streams.
+func appendTailRequestFrame(dst []byte) []byte {
+	return binary.BigEndian.AppendUint16(dst, uint16(tcpFrameTailRequest))
+}
+
 func writeDTLFrame(w io.Writer, payload []byte) error {
 	if len(payload) > 0xffff {
 		return errors.New("dtl: frame too large")
@@ -863,30 +929,54 @@ func writeDTLFrame(w io.Writer, payload []byte) error {
 	return err
 }
 
-func readDTLFrame(r *bufio.Reader) ([]byte, error) {
+// readDTLFrameEvent is readDTLFrame with an out-of-band tail-request signal.
+// The boolean reports a zero-length control frame; ordinary padding frames are
+// still consumed transparently.
+func readDTLFrameEvent(r *bufio.Reader) ([]byte, bool, error) {
 	for {
 		var hdr [2]byte
 		if _, err := io.ReadFull(r, hdr[:]); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		n := int(binary.BigEndian.Uint16(hdr[:]))
 		if n&tcpFramePadding != 0 {
 			if pad := n &^ tcpFramePadding; pad > 0 {
 				if _, err := io.CopyN(io.Discard, r, int64(pad)); err != nil {
-					return nil, err
+					return nil, false, err
 				}
 			}
 			continue
 		}
+		if n&tcpFrameTailRequest != 0 {
+			if l := n &^ tcpFrameTailRequest; l > 0 {
+				if _, err := io.CopyN(io.Discard, r, int64(l)); err != nil {
+					return nil, false, err
+				}
+			}
+			return nil, true, nil
+		}
 		if n == 0 {
-			return nil, nil
+			return nil, false, nil
 		}
 		payload := make([]byte, n)
 		if _, err := io.ReadFull(r, payload); err != nil {
-			return nil, err
+			return nil, false, err
 		}
 		tcpFramesRead.Add(1)
-		return payload, nil
+		return payload, false, nil
+	}
+}
+
+func readDTLFrame(r *bufio.Reader) ([]byte, error) {
+	for {
+		p, tail, err := readDTLFrameEvent(r)
+		if err != nil {
+			return nil, err
+		}
+		if tail {
+			continue
+		}
+		return p, nil
 	}
 }
 

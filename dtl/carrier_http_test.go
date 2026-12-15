@@ -531,11 +531,11 @@ func TestHTTPSessionLifetimeAndChunkDistribution(t *testing.T) {
 	}
 	for i := 0; i < 200; i++ {
 		ct := p.coalesceTarget()
-		if ct < 2048 || ct > 32*1024 {
+		if ct < 4096 || ct > 32*1024 {
 			t.Fatalf("coalesce target %d out of range", ct)
 		}
 		fd := p.flushDelay()
-		if fd < time.Millisecond || fd > 12*time.Millisecond {
+		if fd < 2*time.Millisecond || fd > 18*time.Millisecond {
 			t.Fatalf("flush delay %v out of range", fd)
 		}
 	}
@@ -550,5 +550,259 @@ func TestHTTPSessionLifetimeAndChunkDistribution(t *testing.T) {
 		if string(got) != string(msg) {
 			t.Fatalf("got %q want %q", got, msg)
 		}
+	}
+}
+
+type resetTrackingListener struct {
+	net.Listener
+	mu    sync.Mutex
+	conns []net.Conn
+}
+
+func (l *resetTrackingListener) Accept() (net.Conn, error) {
+	c, err := l.Listener.Accept()
+	if err != nil {
+		return nil, err
+	}
+	l.mu.Lock()
+	l.conns = append(l.conns, c)
+	l.mu.Unlock()
+	return c, nil
+}
+
+func (l *resetTrackingListener) resetAll() {
+	l.mu.Lock()
+	conns := append([]net.Conn(nil), l.conns...)
+	l.conns = nil
+	l.mu.Unlock()
+	for _, c := range conns {
+		raw := c
+		for {
+			unwrapper, ok := raw.(interface{ Unwrap() net.Conn })
+			if !ok {
+				break
+			}
+			raw = unwrapper.Unwrap()
+		}
+		if tc, ok := raw.(*net.TCPConn); ok {
+			_ = tc.SetLinger(0)
+		}
+		_ = c.Close()
+		_ = raw.Close()
+	}
+}
+
+func newResettableHTTPFront(t *testing.T, sock string) (netip.AddrPort, *resetTrackingListener, func()) {
+	t.Helper()
+	target := &url.URL{Scheme: "http", Host: "unix"}
+	proxy := httputil.NewSingleHostReverseProxy(target)
+	proxy.FlushInterval = -1
+	proxy.Transport = &http.Transport{
+		DisableCompression: true,
+		DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+			var d net.Dialer
+			return d.DialContext(ctx, "unix", sock)
+		},
+	}
+	orig := proxy.Director
+	proxy.Director = func(r *http.Request) {
+		orig(r)
+		r.Host = "unix"
+	}
+	srv := httptest.NewUnstartedServer(proxy)
+	srv.EnableHTTP2 = true
+	tracker := &resetTrackingListener{Listener: srv.Listener}
+	srv.Listener = tracker
+	srv.StartTLS()
+	addr, err := netip.ParseAddrPort(srv.Listener.Addr().String())
+	if err != nil {
+		t.Fatalf("bad listener addr: %v", err)
+	}
+	return addr, tracker, srv.Close
+}
+
+func TestHTTPCarrierReconnectsAfterRST(t *testing.T) {
+	engine := newTCPEngine()
+	sock := filepath.Join(t.TempDir(), "dementia-http.sock")
+	srv := NewHTTPCarrier(HTTPCarrierConfig{
+		Role: "server", SelfSNI: "vpn.test.lab", ListenUnix: sock, Engine: engine,
+		Profiles: []string{"splithttp", "grpc"},
+	})
+	if _, err := srv.Open(0); err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	front, tracker, stopFront := newResettableHTTPFront(t, sock)
+	defer stopFront()
+	cli := NewHTTPCarrier(HTTPCarrierConfig{
+		Role: "client", SelfSNI: "vpn.test.lab", DialAddr: front, Engine: engine,
+		Profiles:      []string{"splithttp", "grpc"},
+		UTLSProfiles:  []string{"chrome_120"},
+		SendQueueSize: 64,
+	})
+	if _, err := cli.Open(0); err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	logical := netip.MustParseAddrPort("203.0.113.10:443")
+	beforeProfile := cli.ActiveProfile()
+	if err := cli.SendTo([]byte("before-rst"), logical); err != nil {
+		t.Fatal(err)
+	}
+	got, ep := recvHTTP(t, srv, 8*time.Second)
+	if string(got) != "before-rst" {
+		t.Fatalf("before got %q", got)
+	}
+	// Continuous receiver for the server carrier.
+	type inbound struct {
+		payload []byte
+		ep      *Endpoint
+	}
+	recvCh := make(chan inbound, 64)
+	go func() {
+		buf := make([]byte, 4096)
+		sizes := []int{0}
+		eps := []conn.Endpoint{nil}
+		for {
+			n, err := srv.Receive([][]byte{buf}, sizes, eps)
+			if err != nil {
+				return
+			}
+			if n == 0 || sizes[0] == 0 {
+				continue
+			}
+			ep, _ := eps[0].(*Endpoint)
+			recvCh <- inbound{append([]byte(nil), buf[:sizes[0]]...), ep}
+		}
+	}()
+	// Inject active RSTs on the front's accepted TLS connections. The client
+	// must rotate profile/IP pool and reconnect without a Bind restart.
+	tracker.resetAll()
+	deadline := time.Now().Add(8 * time.Second)
+	var reconnected bool
+	var want string
+	nextSend := time.Now()
+	for time.Now().Before(deadline) && !reconnected {
+		if time.Now().After(nextSend) {
+			want = fmt.Sprintf("after-rst-%d", time.Now().UnixNano())
+			_ = cli.SendTo([]byte(want), logical)
+			nextSend = time.Now().Add(50 * time.Millisecond)
+		}
+		select {
+		case r := <-recvCh:
+			if string(r.payload) == want {
+				ep = r.ep
+				reconnected = true
+			}
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+	if !reconnected {
+		t.Fatal("HTTP carrier did not reconnect after injected RST")
+	}
+	if cli.ActiveProfile() == beforeProfile {
+		t.Fatalf("profile did not rotate after RST: still %q", cli.ActiveProfile())
+	}
+	if err := srv.SendTo([]byte("reply-after-rst"), ep.AddrPort); err != nil {
+		t.Fatal(err)
+	}
+	got, _ = recvHTTP(t, cli, 8*time.Second)
+	if string(got) != "reply-after-rst" {
+		t.Fatalf("after reply got %q", got)
+	}
+}
+
+type coalesceRecorder struct {
+	net.Conn
+	mu     sync.Mutex
+	buf    []byte
+	writes int
+}
+
+func (c *coalesceRecorder) Write(p []byte) (int, error) {
+	c.mu.Lock()
+	c.writes++
+	c.buf = append(c.buf, p...)
+	n := len(p)
+	c.mu.Unlock()
+	return n, nil
+}
+
+func TestCoalescingConnBatchesSmallWrites(t *testing.T) {
+	server, client := net.Pipe()
+	defer server.Close()
+	rec := &coalesceRecorder{Conn: client}
+	cc := newCoalescingConn(rec)
+	go func() {
+		buf := make([]byte, 1024)
+		for {
+			if _, err := server.Read(buf); err != nil {
+				return
+			}
+		}
+	}()
+	for i := 0; i < 3; i++ {
+		if _, err := cc.Write([]byte{byte('a' + i)}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	deadline := time.Now().Add(time.Second)
+	for {
+		rec.mu.Lock()
+		got := string(rec.buf)
+		writes := rec.writes
+		rec.mu.Unlock()
+		if got == "abc" {
+			if writes != 1 {
+				t.Fatalf("small writes were not coalesced into one raw write: %d writes", writes)
+			}
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("coalesced bytes not flushed: %q", got)
+		}
+		time.Sleep(time.Millisecond)
+	}
+	if err := cc.Close(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestHTTPCarrierTailRequestServesWithoutCorruption(t *testing.T) {
+	for _, profile := range []string{"splithttp", "grpc", "poll", "websocket"} {
+		t.Run(profile, func(t *testing.T) {
+			srv, cli, _, cleanup := startHTTPTestCarrier(t, profile)
+			defer cleanup()
+			logical := netip.MustParseAddrPort("203.0.113.10:443")
+			if err := cli.SendTo([]byte("pre-tail"), logical); err != nil {
+				t.Fatal(err)
+			}
+			got, ep := recvHTTP(t, srv, 8*time.Second)
+			if string(got) != "pre-tail" {
+				t.Fatalf("got %q", got)
+			}
+			cli.mu.Lock()
+			p := cli.peers[logical]
+			cli.mu.Unlock()
+			if p == nil {
+				t.Fatal("missing client peer")
+			}
+			p.requestTail()
+			time.Sleep(25 * time.Millisecond)
+			if err := cli.SendTo([]byte("post-tail"), logical); err != nil {
+				t.Fatal(err)
+			}
+			got, _ = recvHTTP(t, srv, 8*time.Second)
+			if string(got) != "post-tail" {
+				t.Fatalf("post tail got %q", got)
+			}
+			if err := srv.SendTo([]byte("after-tail"), ep.AddrPort); err != nil {
+				t.Fatal(err)
+			}
+			got, _ = recvHTTP(t, cli, 8*time.Second)
+			if string(got) != "after-tail" {
+				t.Fatalf("reply after tail got %q", got)
+			}
+		})
 	}
 }

@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	utls "github.com/refraction-networking/utls"
+
 	"dementia/conn"
 )
 
@@ -717,5 +719,294 @@ func TestBindTCPNoSpuriousByteBudgetRotation(t *testing.T) {
 	}
 	if gotPings.Load() != pingCount {
 		t.Fatalf("pings = %d/%d, want 0%% loss", gotPings.Load(), pingCount)
+	}
+}
+
+type chunkedConn struct {
+	net.Conn
+	chunk int
+	delay time.Duration
+}
+
+func (c *chunkedConn) Write(p []byte) (int, error) {
+	total := 0
+	for len(p) > 0 {
+		n := c.chunk
+		if n > len(p) {
+			n = len(p)
+		}
+		w, err := c.Conn.Write(p[:n])
+		total += w
+		if err != nil {
+			return total, err
+		}
+		if c.delay > 0 {
+			time.Sleep(c.delay)
+		}
+		p = p[n:]
+	}
+	return total, nil
+}
+
+// TestReadClientHelloSegmented verifies that a ClientHello delivered in tiny
+// TCP segments is reassembled without losing the fallback replay buffer.
+func TestReadClientHelloSegmented(t *testing.T) {
+	profiles, err := ParseUTLSProfiles([]string{"chrome_120"}, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c1, c2 := net.Pipe()
+	defer c2.Close()
+	split := &chunkedConn{Conn: c1, chunk: 3, delay: 50 * time.Microsecond}
+	u, err := NewUTLSConn(split, &utls.Config{ServerName: "vpn.test.lab", InsecureSkipVerify: true, NextProtos: []string{"h2", "http/1.1"}}, profiles[0], []string{"h2", "http/1.1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := u.BuildHandshakeState(); err != nil {
+		t.Fatal(err)
+	}
+	if err := u.MarshalClientHello(); err != nil {
+		t.Fatal(err)
+	}
+	rawWant := append([]byte{22, 3, 1, byte(len(u.HandshakeState.Hello.Raw) >> 8), byte(len(u.HandshakeState.Hello.Raw))}, u.HandshakeState.Hello.Raw...)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		_ = u.Handshake()
+	}()
+	_ = c2.SetReadDeadline(time.Now().Add(5 * time.Second))
+	var got []byte
+	var info clientHelloInfo
+	var ok bool
+	readDone := make(chan struct{})
+	go func() {
+		defer close(readDone)
+		got, info, ok = readClientHello(c2)
+	}()
+	select {
+	case <-readDone:
+	case <-time.After(5 * time.Second):
+		c1.Close()
+		t.Fatal("segmented ClientHello read timed out")
+	}
+	c1.Close()
+	<-done
+	if !ok {
+		t.Fatal("segmented ClientHello was not parsed")
+	}
+	if info.sni != "vpn.test.lab" || len(info.alpn) != 0 && len(info.alpn) != 2 {
+		t.Fatalf("bad parsed hello: sni=%q alpn=%v", info.sni, info.alpn)
+	}
+	if !bytes.Equal(got, rawWant) {
+		t.Fatalf("buffered replay mismatch: got %d bytes, want %d", len(got), len(rawWant))
+	}
+}
+
+// TestReadClientHelloMultiRecord verifies handshake-message fragmentation
+// across several TLS handshake records.
+func TestReadClientHelloMultiRecord(t *testing.T) {
+	body := []byte{0x03, 0x03}
+	body = append(body, make([]byte, 32)...)    // random
+	body = append(body, 0)                      // session id len
+	body = append(body, 0x00, 0x02, 0x13, 0x01) // cipher suites
+	body = append(body, 0x01, 0x00)             // compression methods
+	host := "vpn.test.lab"
+	sniData := []byte{0x00, byte(3 + len(host)), 0x00, 0x00, byte(len(host))}
+	sniData = append(sniData, host...)
+	sni := []byte{0x00, 0x00, byte(len(sniData) >> 8), byte(len(sniData))}
+	sni = append(sni, sniData...)
+	alpn := []byte{0x00, 0x10, 0x00, 0x05, 0x00, 0x03, 0x02, 'h', '2'}
+	ext := append(sni, alpn...)
+	body = append(body, byte(len(ext)>>8), byte(len(ext)))
+	body = append(body, ext...)
+	hs := append([]byte{1, byte(len(body) >> 16), byte(len(body) >> 8), byte(len(body))}, body...)
+	var wire []byte
+	for off := 0; off < len(hs); off += 23 {
+		end := off + 23
+		if end > len(hs) {
+			end = len(hs)
+		}
+		chunk := hs[off:end]
+		hdr := []byte{22, 3, 1, byte(len(chunk) >> 8), byte(len(chunk))}
+		wire = append(wire, hdr...)
+		wire = append(wire, chunk...)
+	}
+	c1, c2 := net.Pipe()
+	defer c1.Close()
+	defer c2.Close()
+	go func() {
+		for off := 0; off < len(wire); off += 5 {
+			end := off + 5
+			if end > len(wire) {
+				end = len(wire)
+			}
+			_, _ = c2.Write(wire[off:end])
+		}
+	}()
+	_ = c1.SetReadDeadline(time.Now().Add(2 * time.Second))
+	got, info, ok := readClientHello(c1)
+	if !ok {
+		t.Fatal("multi-record ClientHello rejected")
+	}
+	if info.sni != host || len(info.alpn) != 1 || info.alpn[0] != "h2" {
+		t.Fatalf("bad info: %+v", info)
+	}
+	if !bytes.Equal(got, wire) {
+		t.Fatal("fallback replay buffer does not match raw wire bytes")
+	}
+}
+
+// TestReadClientHelloMalformedFast ensures malformed records fail cleanly.
+func TestReadClientHelloMalformedFast(t *testing.T) {
+	cases := [][]byte{
+		{},
+		{22},
+		{22, 3, 1, 0, 0},
+		{22, 3, 1, 0x40, 0x01}, // oversized handshake record length
+		{22, 3, 1, 0, 2, 0, 0},
+		{22, 3, 1, 0, 4, 1, 0, 0, 0},
+		{23, 3, 3, 0, 1, 0},
+	}
+	for i, payload := range cases {
+		c1, c2 := net.Pipe()
+		go func() {
+			_, _ = c2.Write(payload)
+			c2.Close()
+		}()
+		_ = c1.SetReadDeadline(time.Now().Add(time.Second))
+		start := time.Now()
+		_, _, ok := readClientHello(c1)
+		c1.Close()
+		if ok {
+			t.Fatalf("case %d malformed input accepted", i)
+		}
+		if time.Since(start) > 500*time.Millisecond {
+			t.Fatalf("case %d took too long: %v", i, time.Since(start))
+		}
+	}
+}
+
+func TestDTLTailRequestFrameRoundTrip(t *testing.T) {
+	stream := appendDTLFrame(nil, []byte("first"))
+	stream = appendTailRequestFrame(stream)
+	stream = appendDTLFrame(stream, []byte("second"))
+	stream = appendPaddingFrame(stream, 16)
+	stream = appendDTLFrame(stream, []byte("third"))
+	r := bufio.NewReader(bytes.NewReader(stream))
+	p, tail, err := readDTLFrameEvent(r)
+	if err != nil || string(p) != "first" || tail {
+		t.Fatalf("first frame: p=%q tail=%v err=%v", p, tail, err)
+	}
+	p, tail, err = readDTLFrameEvent(r)
+	if err != nil || !tail || p != nil {
+		t.Fatalf("tail frame: p=%q tail=%v err=%v", p, tail, err)
+	}
+	r = bufio.NewReader(bytes.NewReader(stream))
+	p, err = readDTLFrame(r)
+	if err != nil || string(p) != "first" {
+		t.Fatalf("readDTLFrame first: %q %v", p, err)
+	}
+	p, err = readDTLFrame(r)
+	if err != nil || string(p) != "second" {
+		t.Fatalf("readDTLFrame should skip tail request, got %q err=%v", p, err)
+	}
+}
+
+func TestTCPCarrierRejectsReplayedClientHello(t *testing.T) {
+	engine := newTCPEngine()
+	// Capture a genuine authenticated ClientHello from the real client code.
+	captureLn, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	helloCh := make(chan []byte, 1)
+	go func() {
+		c, err := captureLn.Accept()
+		if err != nil {
+			return
+		}
+		raw, _, _ := readClientHello(c)
+		c.Close()
+		helloCh <- raw
+	}()
+	cli := NewTCPCarrier(TCPCarrierConfig{Role: "client", SelfSNI: "vpn.test.lab", Engine: engine})
+	if _, err := cli.Open(0); err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+	_ = cli.SendTo([]byte("hello"), captureLn.Addr().(*net.TCPAddr).AddrPort())
+	var hello []byte
+	select {
+	case hello = <-helloCh:
+	case <-time.After(3 * time.Second):
+		t.Fatal("timeout capturing ClientHello")
+	}
+	captureLn.Close()
+	if len(hello) == 0 {
+		t.Fatal("empty ClientHello captured")
+	}
+	// Decoy fallback service.
+	decoy, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer decoy.Close()
+	go func() {
+		for {
+			c, err := decoy.Accept()
+			if err != nil {
+				return
+			}
+			go func(c net.Conn) {
+				defer c.Close()
+				_, _ = c.Write([]byte("DECOY-BANNER\n"))
+				buf := make([]byte, 256)
+				for {
+					if _, err := c.Read(buf); err != nil {
+						return
+					}
+				}
+			}(c)
+		}
+	}()
+	srv := NewTCPCarrier(TCPCarrierConfig{
+		Role: "server", SelfSNI: "vpn.test.lab", FallbackAddr: decoy.Addr().(*net.TCPAddr).AddrPort(), Engine: engine,
+	})
+	port, err := srv.Open(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	addr := fmt.Sprintf("127.0.0.1:%d", port)
+	// First use is accepted (valid session MAC + fresh random) and enters the
+	// TLS server path; we do not need to finish the TLS handshake.
+	first, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := first.Write(hello); err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(100 * time.Millisecond)
+	first.Close()
+	time.Sleep(50 * time.Millisecond)
+	// Replaying the exact ClientHello must not authenticate: freshRandom
+	// rejects it and the bytes are spliced to the decoy.
+	second, err := net.Dial("tcp", addr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer second.Close()
+	_ = second.SetDeadline(time.Now().Add(3 * time.Second))
+	if _, err := second.Write(hello); err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 256)
+	n, err := second.Read(buf)
+	if err != nil {
+		t.Fatalf("replayed hello got no fallback response: %v", err)
+	}
+	if !strings.HasPrefix(string(buf[:n]), "DECOY-BANNER") {
+		t.Fatalf("replayed hello was not sent to fallback: %q", buf[:n])
 	}
 }
