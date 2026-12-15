@@ -87,6 +87,11 @@ const (
 	tcpRecordJitter = 256
 	// tcpFramePadding marks a padding frame: length | 0x8000, then padding.
 	tcpFramePadding = 0x8000
+	// tcpPriorityMaxBytes is the maximum DTL frame size routed to the
+	// interactive/control priority queue (ICMP, DNS, WG handshakes/keepalives,
+	// RTP voice, TCP ACKs). Larger frames use the bulk queue so heavy downloads
+	// cannot evict or starve interactive traffic.
+	tcpPriorityMaxBytes = 256
 )
 
 // Diagnostic counters for tests and troubleshooting.
@@ -109,13 +114,14 @@ type tcpSession struct {
 }
 
 type tcpPeer struct {
-	carrier *TCPCarrier
-	session *tcpSession
-	addr    netip.AddrPort
-	conn    net.Conn
-	queue   chan []byte
-	done    chan struct{}
-	once    sync.Once
+	carrier   *TCPCarrier
+	session   *tcpSession
+	addr      netip.AddrPort
+	conn      net.Conn
+	prioQueue chan []byte
+	bulkQueue chan []byte
+	done      chan struct{}
+	once      sync.Once
 	// rng drives record padding; only the writer goroutine touches it.
 	rng *mrand.Rand
 }
@@ -310,13 +316,14 @@ func (c *TCPCarrier) handleInbound(conn net.Conn) {
 		return
 	}
 	peer := &tcpPeer{
-		carrier: c,
-		session: c.session,
-		addr:    remote,
-		conn:    tlsConn,
-		queue:   make(chan []byte, c.cfg.SendQueueSize),
-		done:    make(chan struct{}),
-		rng:     newPeerRNG(),
+		carrier:   c,
+		session:   c.session,
+		addr:      remote,
+		conn:      tlsConn,
+		prioQueue: make(chan []byte, c.cfg.SendQueueSize),
+		bulkQueue: make(chan []byte, c.cfg.SendQueueSize),
+		done:      make(chan struct{}),
+		rng:       newPeerRNG(),
 	}
 	old := c.peers[remote]
 	c.peers[remote] = peer
@@ -517,14 +524,19 @@ func (c *TCPCarrier) spliceFallback(conn net.Conn, buffered []byte) {
 }
 
 // SendTo enqueues one DTL packet for the peer, dialing it first if needed.
-// It never blocks: when the queue is full the oldest packet is dropped.
+// It never blocks: small interactive/control packets go to a separate bounded
+// priority queue so bulk transfers cannot evict them via drop-head.
 func (c *TCPCarrier) SendTo(pkt []byte, addr netip.AddrPort) error {
 	peer, err := c.peerFor(addr)
 	if err != nil {
 		return err
 	}
 	buf := append([]byte(nil), pkt...)
-	enqueueDropHead(peer.queue, buf)
+	if len(buf) <= tcpPriorityMaxBytes {
+		enqueueDropHead(peer.prioQueue, buf)
+	} else {
+		enqueueDropHead(peer.bulkQueue, buf)
+	}
 	return nil
 }
 
@@ -601,13 +613,14 @@ func (c *TCPCarrier) dialLocked(addr netip.AddrPort) (*tcpPeer, error) {
 		return nil, err
 	}
 	peer := &tcpPeer{
-		carrier: c,
-		session: session,
-		addr:    logical,
-		conn:    uconn,
-		queue:   make(chan []byte, c.cfg.SendQueueSize),
-		done:    make(chan struct{}),
-		rng:     newPeerRNG(),
+		carrier:   c,
+		session:   session,
+		addr:      logical,
+		conn:      uconn,
+		prioQueue: make(chan []byte, c.cfg.SendQueueSize),
+		bulkQueue: make(chan []byte, c.cfg.SendQueueSize),
+		done:      make(chan struct{}),
+		rng:       newPeerRNG(),
 	}
 	c.peers[logical] = peer
 	c.startPeer(peer)
@@ -630,6 +643,11 @@ func (c *TCPCarrier) startPeer(p *tcpPeer) {
 		var pending []byte
 		var timer *time.Timer
 		var timerC <-chan time.Time
+		defer func() {
+			if timer != nil {
+				timer.Stop()
+			}
+		}()
 		flush := func() error {
 			if len(pending) == 0 {
 				return nil
@@ -646,36 +664,50 @@ func (c *TCPCarrier) startPeer(p *tcpPeer) {
 			return err
 		}
 		for {
+			var pkt []byte
+			var flushedByTimer bool
+			// Strict priority: always drain small/interactive frames ahead of bulk.
 			select {
-			case pkt := <-p.queue:
-				pending = appendDTLFrame(pending, pkt)
-				if len(pending) >= tcpCoalesceTarget {
-					if err := flush(); err != nil {
-						p.close()
-						return
-					}
-					if timer != nil {
-						timer.Stop()
-						timerC = nil
-					}
-					continue
+			case <-p.done:
+				return
+			case pkt = <-p.prioQueue:
+			default:
+				select {
+				case <-p.done:
+					return
+				case pkt = <-p.prioQueue:
+				case pkt = <-p.bulkQueue:
+				case <-timerC:
+					flushedByTimer = true
 				}
-				if timerC == nil {
-					if timer == nil {
-						timer = time.NewTimer(tcpFlushDelay)
-					} else {
-						timer.Reset(tcpFlushDelay)
-					}
-					timerC = timer.C
-				}
-			case <-timerC:
+			}
+			if flushedByTimer {
 				if err := flush(); err != nil {
 					p.close()
 					return
 				}
 				timerC = nil
-			case <-p.done:
-				return
+				continue
+			}
+			pending = appendDTLFrame(pending, pkt)
+			if len(pending) >= tcpCoalesceTarget {
+				if err := flush(); err != nil {
+					p.close()
+					return
+				}
+				if timer != nil {
+					timer.Stop()
+					timerC = nil
+				}
+				continue
+			}
+			if timerC == nil {
+				if timer == nil {
+					timer = time.NewTimer(tcpFlushDelay)
+				} else {
+					timer.Reset(tcpFlushDelay)
+				}
+				timerC = timer.C
 			}
 		}
 	}()

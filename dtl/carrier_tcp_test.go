@@ -3,10 +3,13 @@ package dtl
 import (
 	"bufio"
 	"bytes"
+	"encoding/binary"
 	"fmt"
 	"net"
 	"net/netip"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -347,5 +350,148 @@ func TestBindTCPDelivery(t *testing.T) {
 	}
 	if got := receivePayload(t, cli.receive); !bytes.Equal(got, reply) {
 		t.Fatalf("client got %q", got)
+	}
+}
+
+// TestTCPCarrierPriorityUnderBulkFlood is the regression test for the 30% ping
+// loss observed under force-TCP + parallel 4MB downloads: a tight bounded
+// SendQueueSize must drop excess bulk 1280B frames without evicting or starving
+// small interactive frames (<= 256B, e.g. ICMP/DNS/WG handshakes).
+func TestTCPCarrierPriorityUnderBulkFlood(t *testing.T) {
+	const (
+		queueSize  = 16
+		smallCount = 40
+		bulkBurst  = 600
+	)
+	engine := newTCPEngine()
+	srv := NewTCPCarrier(TCPCarrierConfig{
+		Role: "server", SelfSNI: "vpn.test.lab", SendQueueSize: queueSize, Engine: engine,
+	})
+	port, err := srv.Open(0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+
+	cli := NewTCPCarrier(TCPCarrierConfig{
+		Role: "client", SelfSNI: "vpn.test.lab", SendQueueSize: queueSize, Engine: engine,
+	})
+	if _, err := cli.Open(0); err != nil {
+		t.Fatal(err)
+	}
+	defer cli.Close()
+
+	serverAddr := netip.AddrPortFrom(netip.MustParseAddr("127.0.0.1"), port)
+
+	// Warm up the TLS session with one small frame so the flood hits an active peer.
+	if err := cli.SendTo([]byte("warmup"), serverAddr); err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := receiveTCP(t, srv); string(got) != "warmup" {
+		t.Fatalf("warmup got %q", got)
+	}
+
+	// Receiver drains the server continuously and counts interactive vs bulk frames.
+	var (
+		smallRecv atomic.Int32
+		bulkRecv  atomic.Int32
+		seenMu    sync.Mutex
+		seenSmall = make(map[uint32]bool, smallCount)
+		stopRecv  = make(chan struct{})
+		recvDone  = make(chan struct{})
+	)
+	go func() {
+		defer close(recvDone)
+		buf := make([]byte, 4096)
+		sizes := []int{0}
+		eps := []conn.Endpoint{nil}
+		for {
+			n, err := srv.Receive([][]byte{buf}, sizes, eps)
+			if err != nil {
+				return
+			}
+			if n == 0 || sizes[0] == 0 {
+				continue
+			}
+			pkt := buf[:sizes[0]]
+			if len(pkt) <= tcpPriorityMaxBytes && len(pkt) >= 8 && string(pkt[:4]) == "PING" {
+				seq := binary.BigEndian.Uint32(pkt[4:8])
+				seenMu.Lock()
+				if !seenSmall[seq] {
+					seenSmall[seq] = true
+					smallRecv.Add(1)
+				}
+				seenMu.Unlock()
+			} else if len(pkt) > tcpPriorityMaxBytes {
+				bulkRecv.Add(1)
+			}
+			select {
+			case <-stopRecv:
+				return
+			default:
+			}
+		}
+	}()
+
+	// Hammer SendTo with 4 concurrent bulk producers while interleaving small pings.
+	bulkPayload := bytes.Repeat([]byte{0xAB}, 1280)
+	var wg sync.WaitGroup
+	for g := 0; g < 4; g++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for i := 0; i < bulkBurst; i++ {
+				if err := cli.SendTo(bulkPayload, serverAddr); err != nil {
+					return
+				}
+			}
+		}()
+	}
+
+	// Send interactive frames concurrently with the bulk flood.
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for seq := uint32(0); seq < smallCount; seq++ {
+			pkt := make([]byte, 96)
+			copy(pkt[:4], "PING")
+			binary.BigEndian.PutUint32(pkt[4:8], seq)
+			if err := cli.SendTo(pkt, serverAddr); err != nil {
+				return
+			}
+			time.Sleep(2 * time.Millisecond)
+		}
+	}()
+
+	wg.Wait()
+
+	// Verify peer queues stay strictly bounded by SendQueueSize.
+	cli.mu.Lock()
+	peer := cli.peers[serverAddr]
+	cli.mu.Unlock()
+	if peer == nil {
+		t.Fatal("missing client peer")
+	}
+	if cap(peer.prioQueue) != queueSize || cap(peer.bulkQueue) != queueSize {
+		t.Fatalf("queue caps = (%d, %d), want (%d, %d)", cap(peer.prioQueue), cap(peer.bulkQueue), queueSize, queueSize)
+	}
+
+	// Wait briefly for in-flight interactive frames to arrive.
+	deadline := time.Now().Add(3 * time.Second)
+	for smallRecv.Load() < smallCount && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+
+	close(stopRecv)
+	_ = srv.Close()
+	<-recvDone
+
+	gotSmall := int(smallRecv.Load())
+	if gotSmall < smallCount-1 {
+		t.Fatalf("interactive delivery under bulk flood: got %d/%d (want >= %d; bulk received=%d)",
+			gotSmall, smallCount, smallCount-1, bulkRecv.Load())
+	}
+	if bulkRecv.Load() == 0 {
+		t.Fatal("expected some bulk frames to be delivered alongside interactive frames")
 	}
 }
