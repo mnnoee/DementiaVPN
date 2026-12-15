@@ -97,6 +97,11 @@ struct ipv6hdr {
 	__u16 daddr[8];
 } __attribute__((packed));
 
+struct ipv6_ext {
+	__u8 nexthdr;
+	__u8 hdrlen;
+} __attribute__((packed));
+
 struct udphdr {
 	__u16 source;
 	__u16 dest;
@@ -284,6 +289,32 @@ static int rate_exceeded6(const __u16 *saddr, struct cfg_t *conf) {
 }
 
 
+
+// Walk a bounded IPv6 extension-header chain (Hop-by-Hop 0, Routing 43,
+// Destination Options 60) to the UDP header. Returns the byte offset of the
+// UDP header from the start of the IPv6 header, or 0 if not UDP/too deep.
+static __u32 ipv6_udp_off(struct ipv6hdr *ip6, void *data_end) {
+	__u8 nh = ip6->nexthdr;
+	__u32 off = sizeof(struct ipv6hdr);
+#pragma clang loop unroll(disable)
+	for (int i = 0; i < 4; i++) {
+		if (nh == IPPROTO_UDP)
+			return off;
+		if (nh != 0 && nh != 43 && nh != 60)
+			return 0;
+		if ((void *)((char *)ip6 + off + 2) > data_end)
+			return 0;
+		struct ipv6_ext *eh = (void *)((char *)ip6 + off);
+		__u8 next = eh->nexthdr;
+		__u32 elen = ((__u32)eh->hdrlen + 1) * 8;
+		if ((void *)((char *)ip6 + off + elen) > data_end)
+			return 0;
+		off += elen;
+		nh = next;
+	}
+	return 0;
+}
+
 SEC("xdp")
 int xdp_dementia_redirect(struct xdp_md *ctx) {
 	void *data = (void *)(long)ctx->data;
@@ -330,9 +361,10 @@ int xdp_dementia_redirect(struct xdp_md *ctx) {
 		struct ipv6hdr *ip6 = (void *)(eth + 1);
 		if ((void *)(ip6 + 1) > data_end)
 			return XDP_PASS;
-		if (ip6->nexthdr != IPPROTO_UDP)
+		__u32 uoff = ipv6_udp_off(ip6, data_end);
+		if (uoff == 0)
 			return XDP_PASS;
-		struct udphdr *udp = (void *)(ip6 + 1);
+		struct udphdr *udp = (void *)((char *)ip6 + uoff);
 		if ((void *)(udp + 1) > data_end)
 			return XDP_PASS;
 		__u16 dport = bswap16(udp->dest);
@@ -399,9 +431,10 @@ int tc_dementia_reply(struct __sk_buff *skb) {
 		struct ipv6hdr *ip6 = (void *)(eth + 1);
 		if ((void *)(ip6 + 1) > data_end)
 			return TC_ACT_OK;
-		if (ip6->nexthdr != IPPROTO_UDP)
+		__u32 uoff = ipv6_udp_off(ip6, data_end);
+		if (uoff == 0)
 			return TC_ACT_OK;
-		struct udphdr *udp = (void *)(ip6 + 1);
+		struct udphdr *udp = (void *)((char *)ip6 + uoff);
 		if ((void *)(udp + 1) > data_end)
 			return TC_ACT_OK;
 		if (udp->source != bswap16((__u16)conf->target))
@@ -415,7 +448,7 @@ int tc_dementia_reply(struct __sk_buff *skb) {
 		__u16 old_src = udp->source;
 		__u16 new_src = bswap16((__u16)*orig);
 		udp->source = new_src;
-		bpf_l4_csum_replace(skb, sizeof(struct ethhdr) + sizeof(struct ipv6hdr) + 6, old_src, new_src, 2 | (1ULL << 7));
+		bpf_l4_csum_replace(skb, sizeof(struct ethhdr) + uoff + 6, old_src, new_src, 2 | (1ULL << 7));
 		return TC_ACT_OK;
 	}
 	return TC_ACT_OK;
