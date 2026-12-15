@@ -576,11 +576,27 @@ func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 	return []conn.ReceiveFunc{b.receive}, actual, nil
 }
 
-// Close closes the carrier and stops background goroutines.
+// Close closes the carrier and stops background goroutines. The bind may be
+// reopened afterwards (e.g. on a UAPI listen_port change), so key material is
+// kept until Wipe.
 func (b *Bind) Close() error {
 	b.stopBackground()
 	b.failbackWG.Wait()
 	return b.getCarrier().Close()
+}
+
+// Wipe zeroes cached epoch keys and releases the off-heap master secret. Call
+// it only on final shutdown; the Bind must not be used afterwards.
+func (b *Bind) Wipe() {
+	if b == nil {
+		return
+	}
+	if b.cache != nil {
+		b.cache.wipe()
+	}
+	if b.engine != nil {
+		b.engine.Wipe()
+	}
 }
 
 // SetMark sets SO_MARK on the carrier sockets where supported.

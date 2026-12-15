@@ -66,17 +66,48 @@ type EpochKeys struct {
 // monotonic in time, identical on both peers and computable in O(1). Epoch
 // identifiers are global: block*slotsPerBlock + slot.
 type EpochEngine struct {
-	secret []byte
-	cfg    EpochConfig
+	secret      []byte
+	secretBlock *lockedBlock
+	cfg         EpochConfig
 }
 
 // NewEpochEngine creates an engine. The secret must be identical on both peers.
+// On Linux the master secret is copied into an off-heap mmap'ed page that is
+// mlocked (when permitted) and marked MADV_DONTDUMP instead of the Go heap.
 func NewEpochEngine(masterSecret []byte, cfg EpochConfig) *EpochEngine {
 	cfg.normalize()
-	return &EpochEngine{
-		secret: append([]byte(nil), masterSecret...),
-		cfg:    cfg,
+	e := &EpochEngine{cfg: cfg}
+	if block := newLockedBlock(len(masterSecret), masterSecret); block != nil {
+		e.secretBlock = block
+		e.secret = block.slice(len(masterSecret))
+	} else {
+		e.secret = append([]byte(nil), masterSecret...)
 	}
+	return e
+}
+
+// SecretLocked reports whether the master secret lives in a locked off-heap
+// page (Linux mlock succeeded).
+func (e *EpochEngine) SecretLocked() bool {
+	return e.secretBlock != nil && e.secretBlock.isLocked()
+}
+
+// Wipe zeroes and releases the master secret. After Wipe the engine must not
+// be used again; Bind.Wipe calls it on final shutdown.
+func (e *EpochEngine) Wipe() {
+	if e == nil {
+		return
+	}
+	if e.secretBlock != nil {
+		e.secretBlock.close()
+		e.secretBlock = nil
+		e.secret = nil
+		return
+	}
+	for i := range e.secret {
+		e.secret[i] = 0
+	}
+	e.secret = nil
 }
 
 func (e *EpochEngine) slotsPerBlock() uint64 {

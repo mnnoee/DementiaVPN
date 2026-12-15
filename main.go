@@ -377,6 +377,9 @@ func main() {
 
 	uapi.Close()
 	device.Close()
+	if db, ok := bind.(*dtl.Bind); ok {
+		db.Wipe()
+	}
 
 	logger.Verbosef("Shutting down")
 }
