@@ -44,6 +44,7 @@ type FileConfig struct {
 	ByteBudgetMinIntervalMS int                    `json:"byte_budget_min_interval_ms"`
 	StallTimeoutMS          int                    `json:"stall_timeout_ms"`
 	StallBytes              int                    `json:"stall_bytes"`
+	ReverseCoverMS          int                    `json:"reverse_cover_ms"`
 	ChaosTraffic            bool                   `json:"chaos_traffic"`
 	ActiveProfile           string                 `json:"active_profile"`
 	Profiles                map[string]FileProfile `json:"profiles"`
@@ -113,6 +114,7 @@ func BindConfigFromFile(path string) ([]byte, BindConfig, error) {
 		ByteBudgetMinIntervalMS: fc.ByteBudgetMinIntervalMS,
 		StallTimeoutMS:          fc.StallTimeoutMS,
 		StallBytes:              fc.StallBytes,
+		ReverseCoverDelay:       time.Duration(fc.ReverseCoverMS) * time.Millisecond,
 		ChaosTraffic:            fc.ChaosTraffic,
 	}
 	if len(fc.Profiles) > 0 {

@@ -94,6 +94,10 @@ type BindConfig struct {
 	// MultiIP enables IP-hopping across a pool of server addresses and
 	// optional asymmetric ingress/egress mapping on the server.
 	MultiIP MultiIPConfig
+	// ReverseCoverDelay, on a server, schedules one authenticated decoy
+	// reply in a new 5-tuple if WireGuard produced no response within this
+	// delay. Zero uses the 5 ms server default; a negative value disables it.
+	ReverseCoverDelay time.Duration
 }
 
 // Bind implements conn.Bind: it wraps WireGuard datagrams into DTL packets and
@@ -166,6 +170,14 @@ type Bind struct {
 	chaosMu   sync.Mutex
 	chaosDone chan struct{}
 	chaosWG   sync.WaitGroup
+
+	// Reverse cover: on the server, a new authenticated client 5-tuple gets
+	// one encrypted FlagDecoy reply if WireGuard sends nothing back quickly.
+	coverMu     sync.Mutex
+	coverGen    uint64
+	coverSeen   map[coverKey]coverEntry
+	coverSent   map[coverKey]time.Time
+	coverSendMu sync.Mutex
 
 	replayMu sync.Mutex
 	replay   map[replayKey]*replay.Filter
@@ -333,6 +345,9 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 		replay:         make(map[replayKey]*replay.Filter),
 		volumeProfiles: cfg.VolumeProfiles,
 		shaper:         shaper,
+	}
+	if b.isServerRole() && cfg.ReverseCoverDelay == 0 {
+		b.cfg.ReverseCoverDelay = 5 * time.Millisecond
 	}
 	b.syncCtl = NewSyncController(b.clock, cfg.VRTC.RTTWindowSize, cfg.VRTC.MaxSlewStep)
 	b.nextSyncAt.Store(b.clock.Now().Add(time.Second).UnixNano())
@@ -582,6 +597,9 @@ func (b *Bind) Open(port uint16) ([]conn.ReceiveFunc, uint16, error) {
 func (b *Bind) Close() error {
 	b.stopBackground()
 	b.failbackWG.Wait()
+	b.coverMu.Lock()
+	b.coverGen++
+	b.coverMu.Unlock()
 	return b.getCarrier().Close()
 }
 
@@ -591,12 +609,142 @@ func (b *Bind) Wipe() {
 	if b == nil {
 		return
 	}
+	b.coverMu.Lock()
+	b.coverGen++
+	b.coverMu.Unlock()
+	b.coverSendMu.Lock()
 	if b.cache != nil {
 		b.cache.wipe()
 	}
 	if b.engine != nil {
 		b.engine.Wipe()
 	}
+	b.coverSendMu.Unlock()
+}
+
+// isServerRole reports whether this bind is a server that can answer clients:
+// dual-listen TCP server, explicit multi-IP server, or ephemeral server.
+func (b *Bind) isServerRole() bool {
+	return b.cfg.TCPFallback.ListenAddr.IsValid() ||
+		b.cfg.MultiIP.isServer() ||
+		(b.cfg.Ephemeral.Enabled && b.cfg.Ephemeral.Role == "server")
+}
+
+// coverKey identifies one server-side outer 5-tuple slice: remote client
+// address plus the local server IP that received it.
+type coverKey struct {
+	addr  netip.AddrPort
+	local netip.Addr
+}
+
+type coverEntry struct {
+	scheduled  time.Time
+	lastPacket time.Time
+}
+
+const coverSameFlowWindow = 100 * time.Millisecond
+
+// noteCoverSend records a WireGuard-driven outbound packet to addr so the
+// reverse-cover timer knows the kernel answered this 5-tuple.
+func (b *Bind) noteCoverSend(addr netip.AddrPort, local netip.Addr) {
+	if !b.isServerRole() || b.cfg.ReverseCoverDelay < 0 {
+		return
+	}
+	now := time.Now()
+	key := coverKey{addr: addr, local: local}
+	b.coverMu.Lock()
+	if b.coverSent == nil {
+		b.coverSent = make(map[coverKey]time.Time)
+	}
+	b.coverSent[key] = now
+	if !local.IsValid() {
+		// Older endpoints may not carry the local ingress IP; suppress on
+		// any matching peer address as a conservative fallback.
+		for k := range b.coverSent {
+			if k.addr == addr && k.local.IsValid() {
+				b.coverSent[k] = now
+			}
+		}
+	}
+	if len(b.coverSent) > 4096 {
+		for k, t := range b.coverSent {
+			if now.Sub(t) > 10*time.Minute {
+				delete(b.coverSent, k)
+			}
+		}
+	}
+	b.coverMu.Unlock()
+}
+
+// scheduleCoverDecoy arms one encrypted decoy reply for a new authenticated
+// client 5-tuple if WireGuard itself sends nothing within the delay.
+func (b *Bind) scheduleCoverDecoy(key coverKey) {
+	if !b.isServerRole() || b.cfg.ReverseCoverDelay <= 0 {
+		return
+	}
+	now := time.Now()
+	b.coverMu.Lock()
+	if b.coverSeen == nil {
+		b.coverSeen = make(map[coverKey]coverEntry)
+	}
+	ent, ok := b.coverSeen[key]
+	if ok && now.Sub(ent.lastPacket) < coverSameFlowWindow {
+		// Still the same active flow; just refresh its activity timestamp.
+		ent.lastPacket = now
+		b.coverSeen[key] = ent
+		b.coverMu.Unlock()
+		return
+	}
+	// First packet of a new flow (different 5-tuple, or a reused client
+	// source port after a quiet gap > 100 ms).
+	b.coverSeen[key] = coverEntry{scheduled: now, lastPacket: now}
+	if len(b.coverSeen) > 4096 {
+		for k, e := range b.coverSeen {
+			if now.Sub(e.lastPacket) > 10*time.Minute {
+				delete(b.coverSeen, k)
+			}
+		}
+	}
+	gen := b.coverGen
+	b.coverMu.Unlock()
+
+	delay := b.cfg.ReverseCoverDelay
+	time.AfterFunc(delay, func() { b.fireCoverDecoy(key, now, gen) })
+}
+
+func (b *Bind) fireCoverDecoy(key coverKey, seen time.Time, gen uint64) {
+	b.coverMu.Lock()
+	if b.coverGen != gen {
+		b.coverMu.Unlock()
+		return
+	}
+	if sent, ok := b.coverSent[key]; ok && !sent.Before(seen) {
+		b.coverMu.Unlock()
+		return
+	}
+	if key.local.IsValid() {
+		if sent, ok := b.coverSent[coverKey{addr: key.addr}]; ok && !sent.Before(seen) {
+			b.coverMu.Unlock()
+			return
+		}
+	}
+	b.coverMu.Unlock()
+
+	// Serialize with Wipe so the off-heap keys cannot be released mid-seal.
+	b.coverSendMu.Lock()
+	defer b.coverSendMu.Unlock()
+	b.coverMu.Lock()
+	if b.coverGen != gen {
+		b.coverMu.Unlock()
+		return
+	}
+	b.coverMu.Unlock()
+	keys := b.cache.currentKeys(b.now())
+	pkt, err := b.seal(keys, b.seq.Add(1)-1, FlagDecoy, nil, false)
+	if err != nil {
+		return
+	}
+	_ = b.getCarrier().SendTo(pkt, key.addr)
 }
 
 // SetMark sets SO_MARK on the carrier sockets where supported.
@@ -653,6 +801,7 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 
 	b.lastPeer.Store(e)
 	b.lastSend.Store(now.UnixNano())
+	b.noteCoverSend(e.AddrPort, e.local)
 
 	dst := b.sendDestination(e.AddrPort, keys)
 
@@ -750,6 +899,9 @@ func (b *Bind) receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (int, er
 		copy(bufs[i], inner)
 		sizes[i] = len(inner)
 		b.markReceived()
+		if b.isServerRole() {
+			b.scheduleCoverDecoy(coverKey{addr: ep.AddrPort, local: ep.local})
+		}
 		// On heavy downloads (RX-dominated), pre-warm and proactively rotate
 		// as soon as bidirectional tx+rx bytes cross the budget so the very
 		// next outbound packet/ACK migrates the peer to a fresh 5-tuple before
@@ -1288,6 +1440,7 @@ const (
 type dualInbound struct {
 	payload []byte
 	addr    netip.AddrPort
+	local   netip.Addr
 	via     transportKind
 }
 
@@ -1381,7 +1534,7 @@ func (d *dualCarrier) pump(c Carrier, via transportKind, recv chan dualInbound, 
 		payload := make([]byte, sizes[0])
 		copy(payload, buf[:sizes[0]])
 		select {
-		case recv <- dualInbound{payload: payload, addr: ep.AddrPort, via: via}:
+		case recv <- dualInbound{payload: payload, addr: ep.AddrPort, local: ep.local, via: via}:
 		case <-done:
 			return
 		default: // device is not keeping up: drop
@@ -1433,7 +1586,7 @@ func (d *dualCarrier) Receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (
 	case pkt := <-recv:
 		n := copy(bufs[0], pkt.payload)
 		sizes[0] = n
-		eps[0] = &Endpoint{AddrPort: pkt.addr, via: pkt.via}
+		eps[0] = &Endpoint{AddrPort: pkt.addr, local: pkt.local, via: pkt.via}
 		return 1, nil
 	case <-done:
 		return 0, net.ErrClosed
@@ -1502,6 +1655,9 @@ func (d *dualCarrier) BatchSize() int {
 // Endpoint is a UDP endpoint with the source cache required by conn.Endpoint.
 type Endpoint struct {
 	netip.AddrPort
+	// local is the destination IP of an inbound packet on a multi-bind
+	// server; it distinguishes server IPs for the same client endpoint.
+	local netip.Addr
 	// via is set by the dual carrier; zero means UDP.
 	via transportKind
 }

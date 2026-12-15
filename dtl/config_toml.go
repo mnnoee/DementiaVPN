@@ -27,6 +27,7 @@ type TomlConfig struct {
 		ChaosTraffic      bool   `toml:"chaos_traffic"`
 		StallTimeoutMS    int    `toml:"stall_timeout_ms"`
 		StallBytes        int    `toml:"stall_bytes"`
+		ReverseCoverMS    int    `toml:"reverse_cover_ms"`
 		SourcePortHopping bool   `toml:"source_port_hopping"`
 		PortHopping       *bool  `toml:"port_hopping"`
 		GracePeriodMS     int    `toml:"grace_period_ms"`
@@ -142,6 +143,7 @@ func BindConfigFromTOML(path string) ([]byte, BindConfig, error) {
 		ChaosTraffic:      tc.DTL.ChaosTraffic,
 		StallTimeoutMS:    tc.DTL.StallTimeoutMS,
 		StallBytes:        tc.DTL.StallBytes,
+		ReverseCoverDelay: time.Duration(tc.DTL.ReverseCoverMS) * time.Millisecond,
 		SourcePortHopping: tc.DTL.SourcePortHopping,
 		GracePeriod:       time.Duration(tc.DTL.GracePeriodMS) * time.Millisecond,
 		MaxPacketSize:     tc.DTL.Padding.MaxPacketSize,

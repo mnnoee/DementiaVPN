@@ -482,7 +482,7 @@ func (c *UDPCarrier) receiveMulti(m *multiBind, bufs [][]byte, sizes []int, eps 
 		defer c.bufPool.Put(pkt.pool)
 		n := copy(bufs[0], pkt.buf)
 		sizes[0] = n
-		eps[0] = &Endpoint{AddrPort: pkt.addr}
+		eps[0] = &Endpoint{AddrPort: pkt.addr, local: pkt.local}
 		c.recordLocal(pkt.addr, pkt.local)
 		return 1, nil
 	case <-m.done:
