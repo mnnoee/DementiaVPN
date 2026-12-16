@@ -70,6 +70,12 @@ type TomlConfig struct {
 			IntervalMS      int     `toml:"interval_ms"`
 			JitterMS        float64 `toml:"jitter_ms"`
 			PacketSize      int     `toml:"packet_size"`
+			SizeSamples     []int   `toml:"size_samples"`
+			VADEnabled      bool    `toml:"vad_enabled"`
+			TalkMeanMS      int     `toml:"talk_mean_ms"`
+			SilenceMeanMS   int     `toml:"silence_mean_ms"`
+			DTXIntervalMS   int     `toml:"dtx_interval_ms"`
+			DTXPacketSize   int     `toml:"dtx_packet_size"`
 			MaxQueuePackets int     `toml:"max_queue_packets"`
 			MaxQueueBytes   int     `toml:"max_queue_bytes"`
 		} `toml:"paranoid"`
@@ -427,13 +433,32 @@ func BindConfigFromTOML(path string) ([]byte, BindConfig, error) {
 	if par.Enabled && par.JitterMS < 0 {
 		return nil, BindConfig{}, fmt.Errorf("dtl: paranoid.jitter_ms must be non-negative")
 	}
+	if par.Enabled {
+		for _, s := range par.SizeSamples {
+			if s < 64 || s > MaxUDPPayload {
+				return nil, BindConfig{}, fmt.Errorf("dtl: paranoid.size_samples entries must be between 64 and %d", MaxUDPPayload)
+			}
+		}
+		if par.DTXPacketSize != 0 && (par.DTXPacketSize < 64 || par.DTXPacketSize > MaxUDPPayload) {
+			return nil, BindConfig{}, fmt.Errorf("dtl: paranoid.dtx_packet_size must be between 64 and %d", MaxUDPPayload)
+		}
+		if par.TalkMeanMS < 0 || par.SilenceMeanMS < 0 || par.DTXIntervalMS < 0 {
+			return nil, BindConfig{}, fmt.Errorf("dtl: paranoid VAD durations must be non-negative")
+		}
+	}
 	cfg.Paranoid = ParanoidConfig{
-		Enabled:    par.Enabled,
-		Interval:   time.Duration(par.IntervalMS) * time.Millisecond,
-		Jitter:     time.Duration(par.JitterMS * float64(time.Millisecond)),
-		PacketSize: par.PacketSize,
-		MaxQueue:   par.MaxQueuePackets,
-		MaxQueueB:  par.MaxQueueBytes,
+		Enabled:       par.Enabled,
+		Interval:      time.Duration(par.IntervalMS) * time.Millisecond,
+		Jitter:        time.Duration(par.JitterMS * float64(time.Millisecond)),
+		PacketSize:    par.PacketSize,
+		SizeSamples:   append([]int(nil), par.SizeSamples...),
+		VADEnabled:    par.VADEnabled,
+		TalkMean:      time.Duration(par.TalkMeanMS) * time.Millisecond,
+		SilenceMean:   time.Duration(par.SilenceMeanMS) * time.Millisecond,
+		DTXInterval:   time.Duration(par.DTXIntervalMS) * time.Millisecond,
+		DTXPacketSize: par.DTXPacketSize,
+		MaxQueue:      par.MaxQueuePackets,
+		MaxQueueB:     par.MaxQueueBytes,
 	}
 
 	if pf := tc.DTL.Padding.ProfilesFile; pf != "" {

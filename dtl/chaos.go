@@ -65,11 +65,14 @@ func (b *Bind) runBackground(done <-chan struct{}) {
 			return
 		case <-paranoidC:
 			b.slotMu.Lock()
-			b.paranoidTickLocked()
+			nextStep := b.paranoidTickLocked()
 			b.slotMu.Unlock()
+			if nextStep <= 0 {
+				nextStep = b.paranoidNextInterval()
+			}
 			// Advance an absolute deadline so ticker processing time and
 			// timer reset latency do not bias the average cadence.
-			nextParanoid = nextParanoid.Add(b.paranoidNextInterval())
+			nextParanoid = nextParanoid.Add(nextStep)
 			delay := time.Until(nextParanoid)
 			if delay < 0 {
 				delay = 0

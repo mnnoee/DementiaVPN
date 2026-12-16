@@ -272,3 +272,115 @@ func TestParanoidJitterBounds(t *testing.T) {
 		t.Fatalf("jitter produced only %d distinct intervals", len(seen))
 	}
 }
+
+func TestParanoidVBRAndVADFragmentReassembly(t *testing.T) {
+	rec := &recordCarrier{}
+	samples := []int{110, 132, 165, 220}
+	cfg := testBindConfig()
+	cfg.Carrier = rec
+	cfg.Paranoid = ParanoidConfig{
+		Enabled:       true,
+		Interval:      20 * time.Millisecond,
+		Jitter:        500 * time.Microsecond,
+		SizeSamples:   samples,
+		VADEnabled:    true,
+		TalkMean:      100 * time.Millisecond,
+		SilenceMean:   200 * time.Millisecond,
+		DTXInterval:   200 * time.Millisecond,
+		DTXPacketSize: 64,
+	}
+	tx := NewBind(testSecret(), cfg)
+	rx := NewBind(testSecret(), testBindConfig())
+	if _, _, err := tx.Open(0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tx.Close() })
+
+	ep, _ := tx.ParseEndpoint("198.51.100.8:5004")
+	orig := make([]byte, 1400)
+	for i := range orig {
+		orig[i] = byte((i*37 + 13) & 0xff)
+	}
+	if err := tx.Send([][]byte{orig}, ep); err != nil {
+		t.Fatal(err)
+	}
+
+	allowed := map[int]bool{64: true, 110: true, 132: true, 165: true, 220: true}
+	seenSizes := map[int]int{}
+	sawTalkStep := false
+	sawDTXStep := false
+	for i := 0; i < 400; i++ {
+		tx.slotMu.Lock()
+		step := tx.paranoidTickLocked()
+		tx.slotMu.Unlock()
+		if step >= 19*time.Millisecond && step <= 21*time.Millisecond {
+			sawTalkStep = true
+		}
+		if step >= 199*time.Millisecond && step <= 201*time.Millisecond {
+			sawDTXStep = true
+		}
+	}
+	if !sawTalkStep || !sawDTXStep {
+		t.Fatalf("expected both talk and DTX steps, got talk=%v dtx=%v", sawTalkStep, sawDTXStep)
+	}
+
+	pkts := rec.snapshot()
+	if len(pkts) < 100 {
+		t.Fatalf("too few packets emitted: %d", len(pkts))
+	}
+	var got []byte
+	src := netip.MustParseAddrPort("198.51.100.9:50000")
+	for i, p := range pkts {
+		if !allowed[len(p)] {
+			t.Fatalf("packet %d unexpected size %d", i, len(p))
+		}
+		seenSizes[len(p)]++
+		out, _, ok := rx.openPacket(p, src)
+		if !ok {
+			t.Fatalf("packet %d failed auth", i)
+		}
+		if len(out) > 0 {
+			got = append([]byte(nil), out...)
+		}
+	}
+	if !bytes.Equal(got, orig) {
+		t.Fatalf("reassembled payload mismatch: got %d bytes, want %d", len(got), len(orig))
+	}
+	if len(seenSizes) < 4 {
+		t.Fatalf("expected VBR + DTX size variety, saw only %v", seenSizes)
+	}
+}
+
+func TestParanoidVBRVADConfigTOML(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "vbr.toml")
+	content := `
+[master]
+secret_hex = "00112233445566778899aabbccddeeff"
+
+[dtl.paranoid]
+enabled = true
+interval_ms = 20
+jitter_ms = 0.5
+size_samples = [110, 125, 140, 180]
+vad_enabled = true
+talk_mean_ms = 1200
+silence_mean_ms = 800
+dtx_interval_ms = 200
+dtx_packet_size = 64
+`
+	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	_, cfg, err := BindConfigFromTOML(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Paranoid.VADEnabled || len(cfg.Paranoid.SizeSamples) != 4 ||
+		cfg.Paranoid.TalkMean != 1200*time.Millisecond ||
+		cfg.Paranoid.SilenceMean != 800*time.Millisecond ||
+		cfg.Paranoid.DTXInterval != 200*time.Millisecond ||
+		cfg.Paranoid.DTXPacketSize != 64 {
+		t.Fatalf("unexpected VBR/VAD config: %+v", cfg.Paranoid)
+	}
+}

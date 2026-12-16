@@ -130,8 +130,12 @@ type httpPeerSession struct {
 func (s *httpPeerSession) touch() { s.lastSeen.Store(time.Now().UnixNano()) }
 
 func (s *httpPeerSession) enter() {
-	if s.active.Add(1) == 1 && s.cleanup != nil {
-		s.cleanup.Stop()
+	if s.active.Add(1) == 1 {
+		s.carrier.mu.Lock()
+		if s.cleanup != nil {
+			s.cleanup.Stop()
+		}
+		s.carrier.mu.Unlock()
 	}
 	s.touch()
 }
@@ -139,10 +143,12 @@ func (s *httpPeerSession) enter() {
 func (s *httpPeerSession) leave() {
 	if s.active.Add(-1) <= 0 {
 		s.carrier.mu.Lock()
-		if s.cleanup == nil {
-			s.cleanup = time.AfterFunc(2*time.Second, func() { s.carrier.expireSession(s) })
-		} else {
-			s.cleanup.Reset(2 * time.Second)
+		if s.active.Load() <= 0 {
+			if s.cleanup == nil {
+				s.cleanup = time.AfterFunc(2*time.Second, func() { s.carrier.expireSession(s) })
+			} else {
+				s.cleanup.Reset(2 * time.Second)
+			}
 		}
 		s.carrier.mu.Unlock()
 	}

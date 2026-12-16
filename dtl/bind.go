@@ -200,6 +200,8 @@ type Bind struct {
 	paranoidQueue       [][]byte
 	paranoidQueuedBytes int
 	paranoidPending     *paranoidPending
+	paranoidTalking     bool
+	paranoidVADInit     bool
 
 	// Reverse cover: on the server, a new authenticated client 5-tuple gets
 	// one encrypted FlagDecoy reply if WireGuard sends nothing back quickly.
@@ -1278,6 +1280,14 @@ func (b *Bind) maybeRotate(keys EpochKeys) {
 		return
 	}
 	timeout := time.Duration(b.cfg.StallTimeoutMS) * time.Millisecond
+	if b.cfg.Paranoid.Enabled && b.cfg.Paranoid.VADEnabled {
+		// Silence/DTX pauses are normal in VAD mode and must not trigger
+		// premature emergency rotations.
+		vadFloor := 3*b.cfg.Paranoid.DTXInterval + b.cfg.Paranoid.SilenceMean
+		if timeout < vadFloor {
+			timeout = vadFloor
+		}
+	}
 	if time.Since(time.Unix(0, last)) < timeout {
 		return
 	}
@@ -1343,7 +1353,7 @@ func (b *Bind) rotateAndSwitch(keys EpochKeys) bool {
 	// session-init decoy on a brand-new 5-tuple). This lets the server send
 	// pending/retransmitted inner data even when the stalled flow has no
 	// outbound application packet queued yet.
-	if !b.usingTCP() {
+	if !b.usingTCP() && !b.cfg.Paranoid.Enabled {
 		if peer := b.lastPeer.Load(); peer != nil && peer.AddrPort.IsValid() {
 			keys := b.cache.currentKeys(b.now())
 			dst := b.sendDestination(peer.AddrPort, keys)

@@ -14,24 +14,41 @@ import (
 // FlagDecoy. Real throughput is bounded by PacketSize/Interval and extra
 // latency appears because payloads wait for scheduled slots.
 type ParanoidConfig struct {
-	Enabled    bool
-	Interval   time.Duration
-	Jitter     time.Duration // per-tick uniform jitter +/- Jitter (0 disables)
-	PacketSize int
-	MaxQueue   int // max queued WG payloads (default 512)
-	MaxQueueB  int // max queued bytes (default 1 MiB)
+	Enabled       bool
+	Interval      time.Duration
+	Jitter        time.Duration // per-tick uniform jitter +/- Jitter (0 disables)
+	PacketSize    int
+	SizeSamples   []int         // optional empirical talk packet sizes (e.g. Opus VBR); overrides PacketSize when non-empty
+	VADEnabled    bool          // 2-state Markov talk/silence (DTX) cadence independent of WG queue
+	TalkMean      time.Duration // mean talkspurt duration (default 1200ms)
+	SilenceMean   time.Duration // mean silence duration (default 800ms)
+	DTXInterval   time.Duration // silence comfort-noise cadence (default 200ms)
+	DTXPacketSize int           // silence comfort-noise packet size (default 64)
+	MaxQueue      int           // max queued WG payloads (default 512)
+	MaxQueueB     int           // max queued bytes (default 1 MiB)
 }
 
 const (
-	defaultParanoidIntervalMS = 20
-	defaultParanoidPacketSize = 172
-	defaultParanoidQueue      = 512
-	defaultParanoidQueueBytes = 1 << 20
+	defaultParanoidIntervalMS    = 20
+	defaultParanoidPacketSize    = 172
+	defaultParanoidQueue         = 512
+	defaultParanoidQueueBytes    = 1 << 20
+	defaultParanoidTalkMeanMS    = 1200
+	defaultParanoidSilenceMeanMS = 800
+	defaultParanoidDTXIntervalMS = 200
+	defaultParanoidDTXPacketSize = 64
 )
 
 func (c *ParanoidConfig) normalize(maxPacket, fragmentCap int) {
 	if !c.Enabled {
 		return
+	}
+	capMax := maxPacket
+	if fragmentCap > 0 && capMax > fragmentCap {
+		capMax = fragmentCap
+	}
+	if capMax < 64 {
+		capMax = 64
 	}
 	if c.Interval <= 0 {
 		c.Interval = defaultParanoidIntervalMS * time.Millisecond
@@ -42,11 +59,41 @@ func (c *ParanoidConfig) normalize(maxPacket, fragmentCap int) {
 	if c.PacketSize < 64 {
 		c.PacketSize = 64
 	}
-	if c.PacketSize > maxPacket {
-		c.PacketSize = maxPacket
+	if c.PacketSize > capMax {
+		c.PacketSize = capMax
 	}
-	if fragmentCap > 0 && c.PacketSize > fragmentCap {
-		c.PacketSize = fragmentCap
+	if len(c.SizeSamples) > 0 {
+		clean := make([]int, 0, len(c.SizeSamples))
+		for _, s := range c.SizeSamples {
+			if s < 64 {
+				s = 64
+			}
+			if s > capMax {
+				s = capMax
+			}
+			clean = append(clean, s)
+		}
+		c.SizeSamples = clean
+	}
+	if c.VADEnabled {
+		if c.TalkMean <= 0 {
+			c.TalkMean = defaultParanoidTalkMeanMS * time.Millisecond
+		}
+		if c.SilenceMean <= 0 {
+			c.SilenceMean = defaultParanoidSilenceMeanMS * time.Millisecond
+		}
+		if c.DTXInterval <= 0 {
+			c.DTXInterval = defaultParanoidDTXIntervalMS * time.Millisecond
+		}
+		if c.DTXPacketSize <= 0 {
+			c.DTXPacketSize = defaultParanoidDTXPacketSize
+		}
+		if c.DTXPacketSize < 64 {
+			c.DTXPacketSize = 64
+		}
+		if c.DTXPacketSize > capMax {
+			c.DTXPacketSize = capMax
+		}
 	}
 	if c.MaxQueue <= 0 {
 		c.MaxQueue = defaultParanoidQueue
@@ -62,25 +109,101 @@ func (c *ParanoidConfig) normalize(maxPacket, fragmentCap int) {
 	}
 }
 
+func paranoidRandUint32() (uint32, bool) {
+	var buf [4]byte
+	if _, err := cryptorand.Read(buf[:]); err != nil {
+		return 0, false
+	}
+	return binary.BigEndian.Uint32(buf[:]), true
+}
+
+func paranoidRandFloat() float64 {
+	v, ok := paranoidRandUint32()
+	if !ok {
+		return 0.5
+	}
+	return float64(v) / 4294967296.0
+}
+
+func (b *Bind) paranoidJittered(base time.Duration) time.Duration {
+	j := b.cfg.Paranoid.Jitter
+	if j <= 0 {
+		return base
+	}
+	v, ok := paranoidRandUint32()
+	if !ok {
+		return base
+	}
+	span := uint64(2*j) + 1
+	off := time.Duration(uint64(v)%span) - j
+	if base+off < time.Millisecond {
+		return time.Millisecond
+	}
+	return base + off
+}
+
 // paranoidNextInterval returns the delay to the next scheduled slot. With
 // Jitter > 0 each interval is uniformly perturbed by +/-Jitter so the outer
 // cadence has realistic timer jitter instead of an exact 20.000 ms grid.
 func (b *Bind) paranoidNextInterval() time.Duration {
-	iv := b.cfg.Paranoid.Interval
-	j := b.cfg.Paranoid.Jitter
-	if j <= 0 {
-		return iv
+	return b.paranoidJittered(b.cfg.Paranoid.Interval)
+}
+
+func (b *Bind) paranoidSampleTalkSize() int {
+	samples := b.cfg.Paranoid.SizeSamples
+	if len(samples) == 0 {
+		return b.cfg.Paranoid.PacketSize
 	}
-	var buf [4]byte
-	if _, err := cryptorand.Read(buf[:]); err != nil {
-		return iv
+	v, ok := paranoidRandUint32()
+	if !ok {
+		return samples[0]
 	}
-	span := uint64(2*j) + 1
-	off := time.Duration(binary.BigEndian.Uint32(buf[:])%uint32(span)) - j
-	if iv+off < time.Millisecond {
-		return time.Millisecond
+	return samples[int(v)%len(samples)]
+}
+
+func (b *Bind) paranoidMinTalkSize() int {
+	samples := b.cfg.Paranoid.SizeSamples
+	if len(samples) == 0 {
+		return b.cfg.Paranoid.PacketSize
 	}
-	return iv + off
+	m := samples[0]
+	for _, s := range samples[1:] {
+		if s < m {
+			m = s
+		}
+	}
+	return m
+}
+
+// paranoidPlanStepLocked chooses the outer packet size and next-slot interval
+// strictly from the configured VBR/VAD stochastic process, independent of
+// WireGuard queue state.
+func (b *Bind) paranoidPlanStepLocked() (int, time.Duration) {
+	cfg := b.cfg.Paranoid
+	if !cfg.VADEnabled {
+		return b.paranoidSampleTalkSize(), b.paranoidJittered(cfg.Interval)
+	}
+	if !b.paranoidVADInit {
+		b.paranoidVADInit = true
+		pTalk := float64(cfg.TalkMean) / float64(cfg.TalkMean+cfg.SilenceMean)
+		b.paranoidTalking = paranoidRandFloat() < pTalk
+	}
+	if b.paranoidTalking {
+		target := b.paranoidSampleTalkSize()
+		step := b.paranoidJittered(cfg.Interval)
+		pLeave := float64(cfg.Interval) / float64(cfg.TalkMean)
+		if paranoidRandFloat() < pLeave {
+			b.paranoidTalking = false
+		}
+		return target, step
+	}
+	target := cfg.DTXPacketSize
+	step := b.paranoidJittered(cfg.DTXInterval)
+	pEnter := float64(cfg.DTXInterval) / float64(cfg.SilenceMean)
+	if paranoidRandFloat() < pEnter {
+		b.paranoidTalking = true
+	}
+	return target, step
 }
 
 type paranoidPending struct {
@@ -97,6 +220,8 @@ func (b *Bind) resetParanoid() {
 	b.paranoidQueue = nil
 	b.paranoidQueuedBytes = 0
 	b.paranoidPending = nil
+	b.paranoidTalking = false
+	b.paranoidVADInit = false
 	b.slotMu.Unlock()
 }
 
@@ -150,11 +275,12 @@ func (b *Bind) paranoidChunkCap(target int) int {
 	return chunk
 }
 
-// paranoidTickLocked emits one constant-size packet. It is called with slotMu
-// held, either from the background ticker or from tests.
-func (b *Bind) paranoidTickLocked() {
+// paranoidTickLocked emits one scheduled packet and returns the delay until
+// the next tick. It is called with slotMu held, either from the background
+// ticker or from tests.
+func (b *Bind) paranoidTickLocked() time.Duration {
 	if !b.cfg.Paranoid.Enabled {
-		return
+		return 0
 	}
 	var e *Endpoint
 	if b.isServerRole() {
@@ -169,14 +295,14 @@ func (b *Bind) paranoidTickLocked() {
 		}
 	}
 	if e == nil || !e.AddrPort.IsValid() {
-		return
+		return b.paranoidNextInterval()
 	}
 	now := b.now()
 	keys := b.cache.currentKeys(now)
 	seq := b.seq.Add(1) - 1
-	target := b.cfg.Paranoid.PacketSize
+	target, nextStep := b.paranoidPlanStepLocked()
 	if target <= 0 {
-		return
+		return nextStep
 	}
 	d := b.currentDisguise()
 	maxOuter := target
@@ -184,22 +310,28 @@ func (b *Bind) paranoidTickLocked() {
 		maxOuter = m
 	}
 	if maxOuter < d.HeaderLen(false)+HeaderSize {
-		return
+		return nextStep
 	}
 
 	// A fresh 5-tuple starts with the session-init packet; keep it on the
-	// same constant-size schedule instead of emitting it out of band.
+	// same scheduled size/cadence instead of emitting it out of band.
 	if b.initPending.Load() {
 		pkt, err := b.sealPacket(keys, seq, FlagDecoy, nil, true, maxOuter, maxOuter, false)
 		if err != nil {
-			return
+			return nextStep
 		}
 		b.initPending.Store(false)
 		b.sendParanoidPacketLocked(pkt, e, keys, now)
-		return
+		return nextStep
 	}
 
-	chunkCap := b.paranoidChunkCap(maxOuter)
+	curChunkCap := b.paranoidChunkCap(maxOuter)
+	baseTalkTarget := b.paranoidMinTalkSize()
+	if m := maxDisguisePacket(d); m > 0 && baseTalkTarget > m {
+		baseTalkTarget = m
+	}
+	baseChunkCap := b.paranoidChunkCap(baseTalkTarget)
+
 	var flags uint8 = FlagDecoy
 	var payload []byte
 	var completePending bool
@@ -214,7 +346,7 @@ func (b *Bind) paranoidTickLocked() {
 		}
 		if off >= len(p.data) {
 			b.paranoidPending = nil
-		} else {
+		} else if end-off <= curChunkCap {
 			hdr := encodeFragmentHeader(fragmentHeader{
 				MsgID:   p.msgID,
 				OrigLen: uint16(len(p.data)),
@@ -228,14 +360,14 @@ func (b *Bind) paranoidTickLocked() {
 			flags = FlagFragment
 		}
 	}
-	if flags == FlagDecoy && len(b.paranoidQueue) > 0 && chunkCap > 0 {
+	if flags == FlagDecoy && b.paranoidPending == nil && len(b.paranoidQueue) > 0 && curChunkCap > 0 {
 		data := b.paranoidQueue[0]
-		if len(data) <= chunkCap {
+		if len(data) <= curChunkCap {
 			payload = data
 			flags = FlagData
 			popPending = true
-		} else if len(data) <= maxFragmentOrigSize {
-			total := (len(data) + chunkCap - 1) / chunkCap
+		} else if len(data) <= maxFragmentOrigSize && baseChunkCap > 0 && baseChunkCap <= curChunkCap {
+			total := (len(data) + baseChunkCap - 1) / baseChunkCap
 			if total >= 2 && total <= maxFragmentCount {
 				msgID := b.fragID.Add(1)
 				hdr := encodeFragmentHeader(fragmentHeader{
@@ -245,7 +377,7 @@ func (b *Bind) paranoidTickLocked() {
 					Index:   0,
 					Total:   uint8(total),
 				})
-				end := chunkCap
+				end := baseChunkCap
 				if end > len(data) {
 					end = len(data)
 				}
@@ -256,7 +388,7 @@ func (b *Bind) paranoidTickLocked() {
 				startPending = &paranoidPending{
 					data:      data,
 					msgID:     msgID,
-					chunkSize: chunkCap,
+					chunkSize: baseChunkCap,
 					total:     uint8(total),
 					offset:    end,
 					index:     1,
@@ -267,7 +399,7 @@ func (b *Bind) paranoidTickLocked() {
 
 	pkt, err := b.sealPacket(keys, seq, flags, payload, false, maxOuter, maxOuter, true)
 	if err != nil {
-		return
+		return nextStep
 	}
 	// Commit queue state only after sealing succeeded.
 	if flags == FlagFragment {
@@ -297,6 +429,7 @@ func (b *Bind) paranoidTickLocked() {
 		b.paranoidPending = nil
 	}
 	b.sendParanoidPacketLocked(pkt, e, keys, now)
+	return nextStep
 }
 
 func (b *Bind) sendParanoidPacketLocked(pkt []byte, e *Endpoint, keys EpochKeys, now time.Time) {
