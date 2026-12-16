@@ -84,10 +84,10 @@ flowchart TB
 | Модуль | Файлы | Назначение |
 | --- | --- | --- |
 | Точка входа | `main.go`, `version.go`, `cmd/dementia-xdp/main.go` | Запуск userspace WireGuard-совместимого демона, чтение `DEMENTIA_CONFIG`, UAPI, `PR_SET_DUMPABLE`, сборка `DementiaBind`, опциональный `ephemeral`, загрузчик XDP/TC. |
-| WireGuard-ядро | `device/*.go`, `tun/*`, `conn/*`, `ipc/*` | Оригинальный `wireguard-go`: `Noise_IKpsk2`, handshake/transport, TUN, UAPI, таймеры, `allowedips`. В `Bind` подставляется `DementiaBind` вместо `StdNetBind`. |
-| DTL-биндинг | `dtl/bind.go`, `dtl/header.go`, `dtl/epoch.go`, `dtl/cache.go`, `dtl/padding.go`, `dtl/disguise.go`, `dtl/zoo.go` | Шифрование DTL-заголовка, эпохи/ключи HKDF, low-popcount GFW padding, протокольный зоопарк, probe defense, reverse cover, батчи, ротации. |
+| WireGuard-ядро | `device/*.go`, `tun/*`, `conn/*`, `ipc/*` | Оригинальный `wireguard-go`: `Noise_IKpsk2`, handshake/transport, TUN, UAPI, таймеры, `allowedips`, а также `flowlane.go` (хэширование внутренних потоков). В `Bind` подставляется `DementiaBind`. |
+| DTL-биндинг | `dtl/bind.go`, `dtl/header.go`, `dtl/epoch.go`, `dtl/cache.go`, `dtl/padding.go`, `dtl/fragment.go`, `dtl/disguise.go`, `dtl/zoo.go` | Шифрование DTL-заголовка, эпохи/ключи HKDF, low-popcount GFW padding, шифрованная UDP-фрагментация (`FlagFragment`), протокольный зоопарк, probe defense, reverse cover, батчи, ротации. |
 | Транспорты | `dtl/carrier.go`, `carrier_udp.go`, `carrier_tcp.go`, `carrier_http.go`, `udp_batch.go`, `utls_profiles.go` | Интерфейс `Carrier`; UDP (`sendmmsg`/`recvmmsg`, hopper, `multiBind`); standalone TLS 1.3; Nginx-first HTTP/HTTPS-зоопарк; `uTLS`-профили и адаптер `ConnectionState`. |
-| Volume / шейпинг | `dtl/volume.go`, `dtl/volume_test.go` | EWMA скорости, выбор профиля по объёму, `volumeShaper` (burst+pause / VAD-DTX), эмпирическая `SizeHistogram`. |
+| Volume / шейпинг | `dtl/volume.go`, `dtl/paranoid.go`, `dtl/volume_test.go`, `dtl/paranoid_test.go` | EWMA скорости, выбор профиля по объёму, `volumeShaper`, `Paranoid` VoIP/Opus VBR+VAD шейпер, эмпирическая `SizeHistogram`. |
 | FSM / адаптивная квота | `dtl/fsm.go`, `dtl/adaptive_test.go` | `linkMetrics` (loss EWMA, latency spike), адаптивная byte-budget квота `8–15 KiB`, расширение/backoff, stall-watchdog, emergency rotate. |
 | VirtualClock / VRTC / NTS | `dtl/vrtc.go`, `dtl/nts.go`, `dtl/vrtc_test.go`, `dtl/nts_test.go` | Монотонный виртуальный wall-clock, in-band time-sync флаги (`0x04`/`0x05`), minimum-RTT фильтр, RFC 8915 NTS-KE/NTP bootstrap без правки системных часов. |
 | Multi-IP | `dtl/multiip.go`, `dtl/multiip_test.go` | Клиентский пул IP для UDP/TCP, серверный `udp_in`/`udp_out` mapping, `slotCounter`. |
@@ -221,6 +221,7 @@ flowchart LR
 | `chaos_traffic` | bool | `false` | Фоновые приманки в простое по логнормальному расписанию. |
 | `reverse_cover_ms` | int | `5` (server) | Задержка cover-ответа на новый 5-tuple (`< 0` отключает). |
 | `source_port_hopping` | bool | `false` | Смена локального UDP source-порта при ротациях. |
+| `flow_lanes` | int | `0` | Опциональная демультиплексизация внутренних потоков (`> 0`) в HTTP/TCP. |
 | `stall_timeout_ms` / `stall_bytes` | int | `3000` / `8192` | Пороги детекта сталла для экстренной ротации / квоты. |
 | `grace_period_ms` | int | `2000` | Сколько старый сокет дочитывает пакеты после ротации. |
 
@@ -238,7 +239,10 @@ flowchart LR
 | `[dtl.hopping] quota_recover_after` | `4` | Число успешных ротаций до попытки расширения квоты. |
 | `[dtl.padding] profiles_file` / `active_profile` | — | Путь к `profiles.db.json` (из `tools/dementia_gen.py`) и профиль по умолчанию. |
 | `[dtl.padding] max_packet_size` | `1472` | Жёсткий потолок внешнего UDP payload. |
+| `[dtl.fragment] enabled` / `packet_size` | `false` / `1200` | Шифрованная DTL-фрагментация UDP (`wire pkt_len_max ≤ 1242 B`, как у QUIC). |
 | `[dtl.volume_profile] mode` | `stealth` | `stealth` — EWMA-выбор профиля + `volumeShaper`; `unlimited` — без шейпера (с предупреждением). |
+| `[dtl.paranoid] enabled` / `interval_ms` / `jitter_ms` / `packet_size` | `false` / `20` / `0` / `172` | VoIP-шейпер с постоянным расписанием (`max_queue_packets=512`, `max_queue_bytes=1 MiB`). |
+| `[dtl.paranoid] size_samples` / `vad_enabled` | `[]` / `false` | Эмпирический Opus VBR + 2-state Markov VAD/DTX (`talk_mean_ms=1200`, `silence_mean_ms=800`, `dtx_interval_ms=200`, `dtx_packet_size=64`). |
 
 ### 4.3 `[dtl.vrtc]`, `[dtl.tcp_fallback]`, `[dtl.multi_ip]`, `[ephemeral]`
 
@@ -297,6 +301,8 @@ flowchart LR
   - `Xray REALITY`: `RF/GBDT/LogReg 1.000`, `FlowPic-MLP AUC 0.964`.
   - `Xray XHTTP (tuned)`: `RF/GBDT/LogReg/FlowPic-RF 1.000`, `FlowPic-MLP AUC 0.992`.
 - **Ablation-аудит и проверка на утечки:** metadata-only без IP даёт `AUC ≈ 0.51` (утечек нет), классификатор сессии — `34.4%` против `33.3%` случайного, `LOSO ≈ CV5`. При удалении **любой** группы фич (`drop-one`) `RF/GBDT` остаются `0.9999–1.0000`, а каждая из 5 групп (`packet_size`, `iat`, `tcp_flags`, `rates`, `directional`) **в одиночку** даёт `0.987–1.000`. Это доказывает фундаментальный многомерный сдвиг инкапсуляции и мультиплексирования, общий для всех L3/proxy-туннелей.
+- **Cross-Domain Transfer (обучение в лабе → реальный трафик VPS и домашнего роутера, 778 TCP / 458 UDP потоков):** лабораторная модель на DementiaVPN даёт `FPR@TPR99 = 33%–92%` (`PPV@1% ≈ 1–2%`), то есть при переносе на реальный интернет роняет половину легитимных сайтов (тогда как длинные разреженные потоки Xray XHTTP ловятся с `FPR@TPR99 = 0%–1.1%`). При обучении напрямую на реальном benign + туннель деревья по-прежнему дают `AUC ≈ 1.0`.
+- **Экспериментальный VoIP-шейпер `[dtl.paranoid]` под WAN-джиттером (`tc netem delay 20ms 5ms`):** `FlowPic-MLP` падает до околослучайного уровня (`AUC 0.45–0.58` на фиксе `172 B`, `0.63–0.78` на Opus VBR+VAD); добавление Opus VBR `size_samples` + 2-state Markov VAD/DTX снижает cross-session `AUC` `RF` / `LogReg` при выравнивании длительностей с `0.95–0.98` до `0.83 / 0.72` (`GBDT 0.87`).
 
 ---
 
