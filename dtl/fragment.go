@@ -8,9 +8,11 @@ import (
 )
 
 const (
-	// DefaultFragmentPacketSize is the default outer UDP cap: benign QUIC in
-	// the lab tops out at 1242 bytes, while WG with MTU 1280 produces ~1346.
-	DefaultFragmentPacketSize = 1242
+	// DefaultFragmentPacketSize is the default outer DTL/UDP payload cap.
+	// Benign QUIC's 1200-byte UDP datagrams become 1242-byte CICFlowMeter
+	// packet lengths on the lab capture point (+14 Ethernet +20 IPv4 +8 UDP);
+	// a 1242-byte DTL payload was observed as 1282, so the cap is 1200.
+	DefaultFragmentPacketSize = 1200
 	// FragmentHeaderSize is the authenticated sub-header prepended to every
 	// FlagFragment payload: MsgID(8) + OrigLen(2) + Offset(2) + Index(1) + Total(1).
 	FragmentHeaderSize = 14
