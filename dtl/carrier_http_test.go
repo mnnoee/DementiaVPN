@@ -782,7 +782,7 @@ func TestHTTPCarrierTailRequestServesWithoutCorruption(t *testing.T) {
 				t.Fatalf("got %q", got)
 			}
 			cli.mu.Lock()
-			p := cli.peers[logical]
+			p := cli.peers[httpPeerKey{addr: logical}]
 			cli.mu.Unlock()
 			if p == nil {
 				t.Fatal("missing client peer")

@@ -47,6 +47,8 @@ type FileConfig struct {
 	StallBytes              int                    `json:"stall_bytes"`
 	ReverseCoverMS          int                    `json:"reverse_cover_ms"`
 	ChaosTraffic            bool                   `json:"chaos_traffic"`
+	FragmentMaxPacketSize   int                    `json:"fragment_max_packet_size"`
+	FlowLanes               int                    `json:"flow_lanes"`
 	ActiveProfile           string                 `json:"active_profile"`
 	Profiles                map[string]FileProfile `json:"profiles"`
 	Ephemeral               struct {
@@ -131,6 +133,8 @@ func BindConfigFromFile(path string) ([]byte, BindConfig, error) {
 		StallBytes:              fc.StallBytes,
 		ReverseCoverDelay:       time.Duration(fc.ReverseCoverMS) * time.Millisecond,
 		ChaosTraffic:            fc.ChaosTraffic,
+		FragmentMaxPacketSize:   fc.FragmentMaxPacketSize,
+		FlowLanes:               fc.FlowLanes,
 	}
 	if len(fc.Profiles) > 0 {
 		applyProfiles(&cfg, fc.Profiles, fc.ActiveProfile, fc.ChaosTraffic)

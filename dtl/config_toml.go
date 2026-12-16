@@ -20,18 +20,20 @@ type TomlConfig struct {
 		SecretHex string `toml:"secret_hex"`
 	} `toml:"master"`
 	DTL struct {
-		LogLevel          string `toml:"log_level"`
-		ProtocolPool      string `toml:"protocol_pool"`
-		ProbeDefense      bool   `toml:"probe_defense"`
-		DecoyBurst        int    `toml:"decoy_burst"`
-		ChaosTraffic      bool   `toml:"chaos_traffic"`
-		StallTimeoutMS    int    `toml:"stall_timeout_ms"`
-		StallBytes        int    `toml:"stall_bytes"`
-		ReverseCoverMS    int    `toml:"reverse_cover_ms"`
-		SourcePortHopping bool   `toml:"source_port_hopping"`
-		PortHopping       *bool  `toml:"port_hopping"`
-		GracePeriodMS     int    `toml:"grace_period_ms"`
-		Epoch             struct {
+		LogLevel              string `toml:"log_level"`
+		ProtocolPool          string `toml:"protocol_pool"`
+		ProbeDefense          bool   `toml:"probe_defense"`
+		DecoyBurst            int    `toml:"decoy_burst"`
+		ChaosTraffic          bool   `toml:"chaos_traffic"`
+		StallTimeoutMS        int    `toml:"stall_timeout_ms"`
+		StallBytes            int    `toml:"stall_bytes"`
+		ReverseCoverMS        int    `toml:"reverse_cover_ms"`
+		FragmentMaxPacketSize int    `toml:"fragment_max_packet_size"`
+		FlowLanes             int    `toml:"flow_lanes"`
+		SourcePortHopping     bool   `toml:"source_port_hopping"`
+		PortHopping           *bool  `toml:"port_hopping"`
+		GracePeriodMS         int    `toml:"grace_period_ms"`
+		Epoch                 struct {
 			MinDurationSec int `toml:"min_duration_sec"`
 			MaxDurationSec int `toml:"max_duration_sec"`
 			DriftOffsetSec int `toml:"drift_offset_sec"`
@@ -63,6 +65,13 @@ type TomlConfig struct {
 		VolumeProfile struct {
 			Mode string `toml:"mode"`
 		} `toml:"volume_profile"`
+		Paranoid struct {
+			Enabled         bool `toml:"enabled"`
+			IntervalMS      int  `toml:"interval_ms"`
+			PacketSize      int  `toml:"packet_size"`
+			MaxQueuePackets int  `toml:"max_queue_packets"`
+			MaxQueueBytes   int  `toml:"max_queue_bytes"`
+		} `toml:"paranoid"`
 		VRTC struct {
 			Enabled         bool     `toml:"enabled"`
 			SyncIntervalMin string   `toml:"sync_interval_min"`
@@ -157,16 +166,18 @@ func BindConfigFromTOML(path string) ([]byte, BindConfig, error) {
 			MaxDuration: time.Duration(tc.DTL.Epoch.MaxDurationSec) * time.Second,
 			DriftOffset: time.Duration(tc.DTL.Epoch.DriftOffsetSec) * time.Second,
 		},
-		ProtocolPool:      tc.DTL.ProtocolPool,
-		ProbeDefense:      tc.DTL.ProbeDefense,
-		DecoyBurst:        tc.DTL.DecoyBurst,
-		ChaosTraffic:      tc.DTL.ChaosTraffic,
-		StallTimeoutMS:    tc.DTL.StallTimeoutMS,
-		StallBytes:        tc.DTL.StallBytes,
-		ReverseCoverDelay: time.Duration(tc.DTL.ReverseCoverMS) * time.Millisecond,
-		SourcePortHopping: tc.DTL.SourcePortHopping,
-		GracePeriod:       time.Duration(tc.DTL.GracePeriodMS) * time.Millisecond,
-		MaxPacketSize:     tc.DTL.Padding.MaxPacketSize,
+		ProtocolPool:          tc.DTL.ProtocolPool,
+		ProbeDefense:          tc.DTL.ProbeDefense,
+		DecoyBurst:            tc.DTL.DecoyBurst,
+		ChaosTraffic:          tc.DTL.ChaosTraffic,
+		StallTimeoutMS:        tc.DTL.StallTimeoutMS,
+		StallBytes:            tc.DTL.StallBytes,
+		ReverseCoverDelay:     time.Duration(tc.DTL.ReverseCoverMS) * time.Millisecond,
+		FragmentMaxPacketSize: tc.DTL.FragmentMaxPacketSize,
+		FlowLanes:             tc.DTL.FlowLanes,
+		SourcePortHopping:     tc.DTL.SourcePortHopping,
+		GracePeriod:           time.Duration(tc.DTL.GracePeriodMS) * time.Millisecond,
+		MaxPacketSize:         tc.DTL.Padding.MaxPacketSize,
 	}
 
 	h := tc.DTL.Hopping
@@ -403,6 +414,21 @@ func BindConfigFromTOML(path string) ([]byte, BindConfig, error) {
 		fmt.Fprintln(os.Stderr, "dtl: warning: [dtl.volume_profile] mode = \"unlimited\" disables volume-aware profiles")
 	default:
 		return nil, BindConfig{}, fmt.Errorf("dtl: volume_profile.mode: unknown mode %q", mode)
+	}
+
+	par := tc.DTL.Paranoid
+	if par.Enabled && par.PacketSize != 0 && (par.PacketSize < 64 || par.PacketSize > MaxUDPPayload) {
+		return nil, BindConfig{}, fmt.Errorf("dtl: paranoid.packet_size must be between 64 and %d", MaxUDPPayload)
+	}
+	if par.Enabled && par.IntervalMS < 0 {
+		return nil, BindConfig{}, fmt.Errorf("dtl: paranoid.interval_ms must be positive")
+	}
+	cfg.Paranoid = ParanoidConfig{
+		Enabled:    par.Enabled,
+		Interval:   time.Duration(par.IntervalMS) * time.Millisecond,
+		PacketSize: par.PacketSize,
+		MaxQueue:   par.MaxQueuePackets,
+		MaxQueueB:  par.MaxQueueBytes,
 	}
 
 	if pf := tc.DTL.Padding.ProfilesFile; pf != "" {

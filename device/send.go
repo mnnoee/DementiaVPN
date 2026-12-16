@@ -50,6 +50,7 @@ type QueueOutboundElement struct {
 	nonce   uint64                // nonce for encryption
 	keypair *Keypair              // keypair for encryption
 	peer    *Peer                 // related peer
+	lane    uint32                // canonical inner flow 5-tuple hash (0 for control)
 }
 
 type QueueOutboundElementsContainer struct {
@@ -61,6 +62,7 @@ func (device *Device) NewOutboundElement() *QueueOutboundElement {
 	elem := device.GetOutboundElement()
 	elem.buffer = device.GetMessageBuffer()
 	elem.nonce = 0
+	elem.lane = 0
 	// keypair and peer were cleared (if necessary) by clearPointers.
 	return elem
 }
@@ -74,6 +76,7 @@ func (elem *QueueOutboundElement) clearPointers() {
 	elem.packet = nil
 	elem.keypair = nil
 	elem.peer = nil
+	elem.lane = 0
 }
 
 /* Queues a keepalive if no packets are queued for peer
@@ -272,6 +275,10 @@ func (device *Device) RoutineReadFromTUN() {
 			if peer == nil {
 				continue
 			}
+			// Hash the plaintext inner 5-tuple before WireGuard encrypts it.
+			// The canonical hash is symmetric, so the server's reply on the
+			// target boundary maps to the same outer lane as the request.
+			elem.lane = flowLaneForPacket(elem.packet)
 			elemsForPeer, ok := elemsByPeer[peer]
 			if !ok {
 				elemsForPeer = device.GetOutboundElementsContainer()
@@ -483,9 +490,11 @@ func (peer *Peer) RoutineSequentialSender(maxBatchSize int) {
 	device.log.Verbosef("%v - Routine: sequential sender - started", peer)
 
 	bufs := make([][]byte, 0, maxBatchSize)
+	lanes := make([]uint32, 0, maxBatchSize)
 
 	for elemsContainer := range peer.queue.outbound.c {
 		bufs = bufs[:0]
+		lanes = lanes[:0]
 		if elemsContainer == nil {
 			return
 		}
@@ -511,12 +520,13 @@ func (peer *Peer) RoutineSequentialSender(maxBatchSize int) {
 				dataSent = true
 			}
 			bufs = append(bufs, elem.packet)
+			lanes = append(lanes, elem.lane)
 		}
 
 		peer.timersAnyAuthenticatedPacketTraversal()
 		peer.timersAnyAuthenticatedPacketSent()
 
-		err := peer.SendBuffers(bufs)
+		err := peer.SendBuffersLanes(bufs, lanes)
 		if dataSent {
 			peer.timersDataSent()
 		}

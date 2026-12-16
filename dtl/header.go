@@ -21,9 +21,10 @@ const (
 
 // Packet flags carried in the encrypted DTL header.
 const (
-	FlagData   uint8 = 0x01 // ordinary WireGuard payload
-	FlagDecoy  uint8 = 0x02 // idle decoy packet
-	FlagSwitch uint8 = 0x03 // request to change the mimic personality
+	FlagData     uint8 = 0x01 // ordinary WireGuard payload
+	FlagDecoy    uint8 = 0x02 // idle decoy packet
+	FlagSwitch   uint8 = 0x03 // request to change the mimic personality
+	FlagFragment uint8 = 0x06 // authenticated fragment of a larger payload
 )
 
 // HeaderFields is the plaintext content of the DTL header.
@@ -60,7 +61,7 @@ func (f HeaderFields) Valid() bool {
 		return false
 	}
 	switch f.Flags {
-	case FlagData, FlagDecoy, FlagSwitch, FlagTimeSyncReq, FlagTimeSyncResp:
+	case FlagData, FlagDecoy, FlagSwitch, FlagTimeSyncReq, FlagTimeSyncResp, FlagFragment:
 		return true
 	default:
 		return false

@@ -315,7 +315,8 @@ def capture_one(workdir, tag, bench, cls, session, binary_ready=True):
     }
 
 
-def run_capture_phase(workdir, tag, benchmarks, sessions, binary, config_dir):
+def run_capture_phase(workdir, tag, benchmarks, sessions, binary, config_dir,
+                      capture_order="sequential"):
     push_configs(config_dir)
     push_profiles()
     if binary:
@@ -335,8 +336,14 @@ def run_capture_phase(workdir, tag, benchmarks, sessions, binary, config_dir):
     for bench in benchmarks:
         capmeta[bench] = []
         for session in range(1, sessions + 1):
-            for cls in ("benign", "tunnel"):
+            # ABBA across session pairs: session 1 captures benign->tunnel,
+            # session 2 captures tunnel->benign (A B B A for 2 sessions).
+            order = ("benign", "tunnel")
+            if capture_order == "abba" and session % 2 == 0:
+                order = ("tunnel", "benign")
+            for cls in order:
                 meta = capture_one(workdir, tag, bench, cls, session)
+                meta["capture_order"] = capture_order
                 capmeta[bench].append(meta)
     (workdir / f"captures_{tag}.json").write_text(json.dumps(capmeta, indent=2))
     return capmeta
@@ -748,6 +755,8 @@ def main():
     ap.add_argument("--eval-only", action="store_true", default=False)
     ap.add_argument("--extract-only", action="store_true", default=False)
     ap.add_argument("--tcp-duration", type=float, default=45.0)
+    ap.add_argument("--capture-order", choices=("sequential", "abba"), default="sequential",
+                    help="sequential: benign then tunnel; abba: reverse class order on even sessions")
     a = ap.parse_args()
     workdir = Path(a.outdir) if a.outdir else Path("/root/lab/ml_evasion") / a.tag
     workdir.mkdir(parents=True, exist_ok=True)
@@ -756,7 +765,7 @@ def main():
         capmeta = {}
         if a.capture or not (workdir / f"captures_{a.tag}.json").exists():
             capmeta = run_capture_phase(workdir, a.tag, benchmarks, a.sessions,
-                                        a.binary, a.config_dir)
+                                        a.binary, a.config_dir, a.capture_order)
         else:
             capmeta = json.loads((workdir / f"captures_{a.tag}.json").read_text())
         if not a.extract_only or a.capture:

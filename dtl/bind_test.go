@@ -244,8 +244,10 @@ func hoppedDelivery(t *testing.T) bool {
 }
 
 func TestBindMTUGuard(t *testing.T) {
-	a := NewBind(testSecret(), testBindConfig())
-	b := NewBind(testSecret(), testBindConfig())
+	cfg := testBindConfig()
+	cfg.FragmentMaxPacketSize = -1 // legacy mode: reject instead of fragmenting
+	a := NewBind(testSecret(), cfg)
+	b := NewBind(testSecret(), cfg)
 	openTestBind(t, a)
 	portB := openTestBind(t, b)
 

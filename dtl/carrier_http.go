@@ -22,6 +22,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -41,6 +42,7 @@ const (
 
 	httpAuthCookie    = "_st"
 	httpSessionCookie = "_sid"
+	httpLaneCookie    = "_ln"
 	httpTokenPrefix   = "dementia-http-v1"
 	httpPollWait      = 500 * time.Millisecond
 	httpStreamWait    = 15 * time.Second
@@ -92,8 +94,11 @@ type HTTPCarrierConfig struct {
 	ALPN []string
 	// Path overrides (primarily tests).
 	PathStream, PathEvents, PathUpload, PathWS string
-	// Neutral configurable cookie names (defaults "_sid" / "_st").
-	CookieSession, CookieAuth string
+	// Neutral configurable cookie names (defaults "_sid" / "_st" / "_ln").
+	CookieSession, CookieAuth, CookieLane string
+	// FlowLanes > 1 de-multiplexes canonical inner flow hashes across that
+	// many independent outer HTTP carrier sessions per peer address.
+	FlowLanes int
 	// SessionLifetimeMin/Max enable natural per-connection rotation (lognormal
 	// lifetime in [min,max]); zero disables automatic lifetime closure.
 	SessionLifetimeMin time.Duration
@@ -108,6 +113,7 @@ type httpSession struct {
 type httpPeerSession struct {
 	carrier   *HTTPCarrier
 	id        string
+	lane      uint32
 	addr      netip.AddrPort
 	outPrio   chan []byte
 	outBulk   chan []byte
@@ -167,16 +173,17 @@ type HTTPCarrier struct {
 	cfg    HTTPCarrierConfig
 	engine *EpochEngine
 
-	mu       sync.Mutex
-	ln       net.Listener
-	srv      *http.Server
-	session  *httpSession
-	sessions map[string]*httpPeerSession
-	byAddr   map[netip.AddrPort]*httpPeerSession
-	closed   bool
+	mu           sync.Mutex
+	ln           net.Listener
+	srv          *http.Server
+	session      *httpSession
+	sessions     map[string]*httpPeerSession
+	byAddr       map[netip.AddrPort]*httpPeerSession
+	laneSessions map[uint32]*httpPeerSession
+	closed       bool
 
 	// client side
-	peers        map[netip.AddrPort]*httpClientPeer
+	peers        map[httpPeerKey]*httpClientPeer
 	dialIndex    atomic.Uint64
 	profileIndex atomic.Uint64
 	utlsIndex    atomic.Uint64
@@ -216,6 +223,15 @@ func NewHTTPCarrier(cfg HTTPCarrierConfig) *HTTPCarrier {
 	if cfg.CookieAuth == "" {
 		cfg.CookieAuth = httpAuthCookie
 	}
+	if cfg.CookieLane == "" {
+		cfg.CookieLane = httpLaneCookie
+	}
+	if cfg.FlowLanes < 0 {
+		cfg.FlowLanes = 0
+	}
+	if cfg.FlowLanes > 32 {
+		cfg.FlowLanes = 32
+	}
 	if len(cfg.Profiles) == 0 {
 		cfg.Profiles = append([]string(nil), defaultHTTPProfiles...)
 	}
@@ -232,7 +248,8 @@ func NewHTTPCarrier(cfg HTTPCarrierConfig) *HTTPCarrier {
 		engine:       cfg.Engine,
 		sessions:     make(map[string]*httpPeerSession),
 		byAddr:       make(map[netip.AddrPort]*httpPeerSession),
-		peers:        make(map[netip.AddrPort]*httpClientPeer),
+		laneSessions: make(map[uint32]*httpPeerSession),
+		peers:        make(map[httpPeerKey]*httpClientPeer),
 		utlsProfiles: profiles,
 		replay:       make(map[string]time.Time),
 	}
@@ -261,7 +278,8 @@ func (c *HTTPCarrier) Open(port uint16) (uint16, error) {
 	c.session = &httpSession{recv: make(chan tcpInbound, 1024), done: make(chan struct{})}
 	c.sessions = make(map[string]*httpPeerSession)
 	c.byAddr = make(map[netip.AddrPort]*httpPeerSession)
-	c.peers = make(map[netip.AddrPort]*httpClientPeer)
+	c.laneSessions = make(map[uint32]*httpPeerSession)
+	c.peers = make(map[httpPeerKey]*httpClientPeer)
 	c.closed = false
 	c.mu.Unlock()
 
@@ -318,6 +336,7 @@ func (c *HTTPCarrier) Close() error {
 	c.sessions = nil
 	byAddr := c.byAddr
 	c.byAddr = nil
+	c.laneSessions = nil
 	peers := c.peers
 	c.peers = nil
 	c.mu.Unlock()
@@ -352,6 +371,8 @@ func (c *HTTPCarrier) SetMark(mark uint32) error {
 	return nil
 }
 
+var _ laneSender = (*HTTPCarrier)(nil)
+
 func (c *HTTPCarrier) BatchSize() int { return 1 }
 
 func (c *HTTPCarrier) Rotate() error {
@@ -365,7 +386,7 @@ func (c *HTTPCarrier) Rotate() error {
 	for _, p := range c.peers {
 		peers = append(peers, p)
 	}
-	c.peers = make(map[netip.AddrPort]*httpClientPeer)
+	c.peers = make(map[httpPeerKey]*httpClientPeer)
 	c.mu.Unlock()
 	for _, p := range peers {
 		p.close()
@@ -403,11 +424,12 @@ func (c *HTTPCarrier) deliver(addr netip.AddrPort, payload []byte, viaServer boo
 	}
 	if c.cfg.Role == "client" {
 		c.mu.Lock()
-		p := c.peers[addr]
-		c.mu.Unlock()
-		if p != nil {
-			p.touch()
+		for k, p := range c.peers {
+			if k.addr == addr {
+				p.touch()
+			}
 		}
+		c.mu.Unlock()
 	}
 	c.mu.Lock()
 	s := c.session
@@ -547,16 +569,26 @@ func (c *HTTPCarrier) validateToken(sid, method, path, token string) bool {
 	return true
 }
 
-func (c *HTTPCarrier) authenticate(r *http.Request) (string, bool) {
+func (c *HTTPCarrier) authenticate(r *http.Request) (string, uint32, bool) {
 	sidC, err1 := r.Cookie(c.cfg.CookieSession)
 	authC, err2 := r.Cookie(c.cfg.CookieAuth)
 	if err1 != nil || err2 != nil {
-		return "", false
+		return "", 0, false
 	}
 	if !c.validateToken(sidC.Value, r.Method, r.URL.Path, authC.Value) {
-		return "", false
+		return "", 0, false
 	}
-	return sidC.Value, true
+	var lane uint32
+	if c.cfg.FlowLanes > 1 {
+		if lc, err := r.Cookie(c.cfg.CookieLane); err == nil {
+			n, err := strconv.Atoi(lc.Value)
+			if err != nil || n < 0 || n >= c.cfg.FlowLanes {
+				return "", 0, false
+			}
+			lane = uint32(n)
+		}
+	}
+	return sidC.Value, lane, true
 }
 
 func (c *HTTPCarrier) notFound(w http.ResponseWriter) {
@@ -583,7 +615,7 @@ func (c *HTTPCarrier) sessionByAddr(addr netip.AddrPort) *httpPeerSession {
 	return c.byAddr[addr]
 }
 
-func (c *HTTPCarrier) getOrCreateSession(sid string) *httpPeerSession {
+func (c *HTTPCarrier) getOrCreateSession(sid string, lane uint32) *httpPeerSession {
 	c.mu.Lock()
 	if s := c.sessions[sid]; s != nil {
 		c.mu.Unlock()
@@ -603,6 +635,7 @@ func (c *HTTPCarrier) getOrCreateSession(sid string) *httpPeerSession {
 	s := &httpPeerSession{
 		carrier: c,
 		id:      sid,
+		lane:    lane,
 		addr:    addr,
 		outPrio: make(chan []byte, c.cfg.SendQueueSize),
 		outBulk: make(chan []byte, c.cfg.SendQueueSize),
@@ -612,6 +645,9 @@ func (c *HTTPCarrier) getOrCreateSession(sid string) *httpPeerSession {
 	s.touch()
 	c.sessions[sid] = s
 	c.byAddr[addr] = s
+	if c.cfg.FlowLanes > 1 {
+		c.laneSessions[lane] = s
+	}
 	c.mu.Unlock()
 	return s
 }
@@ -630,6 +666,9 @@ func (c *HTTPCarrier) removeSession(s *httpPeerSession) {
 	}
 	if c.byAddr[s.addr] == s {
 		delete(c.byAddr, s.addr)
+	}
+	if c.laneSessions != nil && c.laneSessions[s.lane] == s {
+		delete(c.laneSessions, s.lane)
 	}
 	c.mu.Unlock()
 	s.close()
@@ -693,12 +732,12 @@ func (s *httpPeerSession) popOutboundEvent(wait time.Duration, maxBytes int, tai
 // --- HTTP server dispatch ---------------------------------------------------
 
 func (c *HTTPCarrier) ServeHTTP(w http.ResponseWriter, r *http.Request) {
-	sid, ok := c.authenticate(r)
+	sid, lane, ok := c.authenticate(r)
 	if !ok {
 		c.notFound(w)
 		return
 	}
-	sess := c.getOrCreateSession(sid)
+	sess := c.getOrCreateSession(sid, lane)
 	if sess == nil {
 		c.notFound(w)
 		return
@@ -1298,15 +1337,29 @@ func (c *HTTPCarrier) handleServerWS(sess *httpPeerSession, w http.ResponseWrite
 // --- server SendTo / client SendTo ------------------------------------------
 
 func (c *HTTPCarrier) SendTo(pkt []byte, addr netip.AddrPort) error {
+	return c.SendToLane(pkt, addr, 0)
+}
+
+// SendToLane sends through the outer session belonging to lane when
+// FlowLanes > 1. In legacy mode lane is ignored.
+func (c *HTTPCarrier) SendToLane(pkt []byte, addr netip.AddrPort, lane uint32) error {
 	if c.cfg.Role == "server" {
-		sess := c.sessionByAddr(addr)
+		var sess *httpPeerSession
+		if c.cfg.FlowLanes > 1 {
+			c.mu.Lock()
+			sess = c.laneSessions[lane]
+			c.mu.Unlock()
+		}
+		if sess == nil {
+			sess = c.sessionByAddr(addr)
+		}
 		if sess == nil {
 			return fmt.Errorf("dtl: no HTTP session for %s", addr)
 		}
 		c.enqueueSession(sess, pkt)
 		return nil
 	}
-	peer, err := c.peerFor(addr)
+	peer, err := c.peerFor(addr, lane)
 	if err != nil {
 		return err
 	}
@@ -1325,6 +1378,7 @@ func (c *HTTPCarrier) SendTo(pkt []byte, addr netip.AddrPort) error {
 type httpClientPeer struct {
 	carrier      *HTTPCarrier
 	addr         netip.AddrPort
+	lane         uint32
 	profile      string
 	sessionID    string
 	prioQueue    chan []byte
@@ -1439,9 +1493,10 @@ func (p *httpClientPeer) close() {
 			_ = c.Close()
 		}
 		removed := false
+		key := httpPeerKey{addr: p.addr, lane: p.lane}
 		p.carrier.mu.Lock()
-		if p.carrier.peers[p.addr] == p {
-			delete(p.carrier.peers, p.addr)
+		if p.carrier.peers[key] == p {
+			delete(p.carrier.peers, key)
 			removed = true
 		}
 		p.carrier.mu.Unlock()
@@ -1726,16 +1781,31 @@ func (c *HTTPCarrier) cookieHeader(p *httpClientPeer, method, path string) (stri
 	if err != nil {
 		return "", err
 	}
-	return c.cfg.CookieSession + "=" + p.sessionID + "; " + c.cfg.CookieAuth + "=" + tok, nil
+	cookie := c.cfg.CookieSession + "=" + p.sessionID + "; " + c.cfg.CookieAuth + "=" + tok
+	if c.cfg.FlowLanes > 1 {
+		cookie += "; " + c.cfg.CookieLane + "=" + strconv.Itoa(int(p.lane))
+	}
+	return cookie, nil
 }
 
-func (c *HTTPCarrier) peerFor(addr netip.AddrPort) (*httpClientPeer, error) {
+type httpPeerKey struct {
+	addr netip.AddrPort
+	lane uint32
+}
+
+func (c *HTTPCarrier) peerFor(addr netip.AddrPort, lane uint32) (*httpClientPeer, error) {
+	if c.cfg.FlowLanes > 1 {
+		lane = lane % uint32(c.cfg.FlowLanes)
+	} else {
+		lane = 0
+	}
+	key := httpPeerKey{addr: addr, lane: lane}
 	c.mu.Lock()
 	if c.closed || c.session == nil {
 		c.mu.Unlock()
 		return nil, net.ErrClosed
 	}
-	if p := c.peers[addr]; p != nil {
+	if p := c.peers[key]; p != nil {
 		c.mu.Unlock()
 		return p, nil
 	}
@@ -1756,6 +1826,7 @@ func (c *HTTPCarrier) peerFor(addr netip.AddrPort) (*httpClientPeer, error) {
 	p := &httpClientPeer{
 		carrier:   c,
 		addr:      addr,
+		lane:      lane,
 		profile:   profile,
 		sessionID: sid,
 		prioQueue: make(chan []byte, c.cfg.SendQueueSize),
@@ -1766,12 +1837,12 @@ func (c *HTTPCarrier) peerFor(addr netip.AddrPort) (*httpClientPeer, error) {
 		ready:     make(chan error, 1),
 	}
 	c.mu.Lock()
-	if existing := c.peers[addr]; existing != nil {
+	if existing := c.peers[key]; existing != nil {
 		c.mu.Unlock()
 		cancel()
 		return existing, nil
 	}
-	c.peers[addr] = p
+	c.peers[key] = p
 	p.touch()
 	c.mu.Unlock()
 	if idle := p.sampleLifetime(); idle > 0 {
@@ -2379,6 +2450,7 @@ func newStreamCarrier(cfg *BindConfig, engine *EpochEngine, role string, onClose
 			ALPN:               tf.ALPN,
 			CookieSession:      tf.CookieSession,
 			CookieAuth:         tf.CookieAuth,
+			FlowLanes:          cfg.FlowLanes,
 			PathStream:         tf.PathStream,
 			PathEvents:         tf.PathEvents,
 			PathUpload:         tf.PathUpload,

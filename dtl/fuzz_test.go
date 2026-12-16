@@ -37,7 +37,7 @@ func FuzzHeaderRoundTrip(f *testing.F) {
 			outer = outer[:64]
 		}
 		// OpenHeader only accepts fields that Valid() allows.
-		validFlags := []uint8{FlagData, FlagDecoy, FlagSwitch, FlagTimeSyncReq, FlagTimeSyncResp}
+		validFlags := []uint8{FlagData, FlagDecoy, FlagSwitch, FlagTimeSyncReq, FlagTimeSyncResp, FlagFragment}
 		fields := HeaderFields{
 			EpochOffset:    int8(epoch%3) - 1,
 			Flags:          validFlags[int(flags)%len(validFlags)],

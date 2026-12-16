@@ -57,6 +57,13 @@ type Bind interface {
 	BatchSize() int
 }
 
+// FlowLaneBind is an optional Bind extension. It receives a canonical hash of
+// each outbound packet's inner IP 5-tuple so carriers can de-multiplex inner
+// flows onto separate outer sessions/lanes.
+type FlowLaneBind interface {
+	SendLanes(bufs [][]byte, ep Endpoint, lanes []uint32) error
+}
+
 // BindSocketToInterface is implemented by Bind objects that support being
 // tied to a single network interface. Used by wireguard-windows.
 type BindSocketToInterface interface {

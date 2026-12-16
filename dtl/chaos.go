@@ -47,6 +47,13 @@ func (b *Bind) runBackground(done <-chan struct{}) {
 	}
 	watchdog := time.NewTicker(50 * time.Millisecond)
 	defer watchdog.Stop()
+	var paranoidTicker *time.Ticker
+	var paranoidC <-chan time.Time
+	if b.cfg.Paranoid.Enabled {
+		paranoidTicker = time.NewTicker(b.cfg.Paranoid.Interval)
+		paranoidC = paranoidTicker.C
+		defer paranoidTicker.Stop()
+	}
 	for {
 		select {
 		case <-done:
@@ -54,6 +61,10 @@ func (b *Bind) runBackground(done <-chan struct{}) {
 				decoyTimer.Stop()
 			}
 			return
+		case <-paranoidC:
+			b.slotMu.Lock()
+			b.paranoidTickLocked()
+			b.slotMu.Unlock()
 		case <-watchdog.C:
 			b.slotMu.Lock()
 			b.maybeRotate(b.cache.currentKeys(b.now()))

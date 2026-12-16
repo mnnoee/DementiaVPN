@@ -86,11 +86,26 @@ type BindConfig struct {
 	PaddingFragments [][]byte
 	// VolumeProfile selects whether the padding profile follows volume.
 	VolumeProfile VolumeProfileConfig
+	// Paranoid enables the constant-profile ("Tamaraw-like") UDP shaper:
+	// one fixed-size packet per fixed interval, decoys when idle and
+	// authenticated fragments for real payloads. It trades throughput and
+	// latency for a flat observable envelope.
+	Paranoid ParanoidConfig
 	// VolumeProfiles are the selectable profiles, ordered by median size.
 	// Filled from the profile database in stealth mode.
 	VolumeProfiles []*TrafficProfile
 	// MaxPacketSize caps the outer UDP payload. Zero means MaxUDPPayload.
 	MaxPacketSize int
+	// FragmentMaxPacketSize caps every non-init UDP DTL datagram. Larger
+	// WireGuard payloads are split into authenticated FlagFragment packets
+	// and reassembled on the peer, keeping outer packets at QUIC-like size.
+	// Zero selects DefaultFragmentPacketSize (1242); a negative value
+	// disables fragmentation.
+	FragmentMaxPacketSize int
+	// FlowLanes, when > 1, opens separate outer HTTP carrier sessions per
+	// canonical inner IP 5-tuple lane (de-multiplexing mode). Zero/one keeps
+	// the legacy single mutliplexed outer session.
+	FlowLanes int
 	// MultiIP enables IP-hopping across a pool of server addresses and
 	// optional asymmetric ingress/egress mapping on the server.
 	MultiIP MultiIPConfig
@@ -133,7 +148,11 @@ type Bind struct {
 	lastEpoch atomic.Uint64
 	hasEpoch  atomic.Bool
 
-	seq atomic.Uint64
+	seq    atomic.Uint64
+	fragID atomic.Uint64
+
+	fragMu sync.Mutex
+	frags  map[fragmentKey]*fragmentGroup
 
 	probeMu     sync.Mutex
 	probeTokens float64
@@ -177,6 +196,11 @@ type Bind struct {
 	chaosDone chan struct{}
 	chaosWG   sync.WaitGroup
 
+	// Paranoid shaping queue/state (guarded by slotMu).
+	paranoidQueue       [][]byte
+	paranoidQueuedBytes int
+	paranoidPending     *paranoidPending
+
 	// Reverse cover: on the server, a new authenticated client 5-tuple gets
 	// one encrypted FlagDecoy reply if WireGuard sends nothing back quickly.
 	coverMu     sync.Mutex
@@ -210,6 +234,12 @@ var _ conn.Bind = (*Bind)(nil)
 func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 	if cfg.MaxPacketSize <= 0 || cfg.MaxPacketSize > MaxUDPPayload {
 		cfg.MaxPacketSize = MaxUDPPayload
+	}
+	if cfg.FragmentMaxPacketSize == 0 {
+		cfg.FragmentMaxPacketSize = DefaultFragmentPacketSize
+	}
+	if cfg.FragmentMaxPacketSize > cfg.MaxPacketSize {
+		cfg.FragmentMaxPacketSize = cfg.MaxPacketSize
 	}
 	disguises := cfg.Disguises
 	if len(disguises) == 0 {
@@ -265,6 +295,7 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 	if cfg.VolumeProfile.Unlimited() {
 		cfg.VolumeProfiles = nil
 	}
+	cfg.Paranoid.normalize(cfg.MaxPacketSize, cfg.FragmentMaxPacketSize)
 	sortProfilesBySize(cfg.VolumeProfiles)
 	var shaper *volumeShaper
 	if !cfg.VolumeProfile.Unlimited() {
@@ -342,6 +373,7 @@ func NewBind(masterSecret []byte, cfg BindConfig) *Bind {
 		disguises:      disguises,
 		carrier:        carrier,
 		replay:         make(map[replayKey]*replay.Filter),
+		frags:          make(map[fragmentKey]*fragmentGroup),
 		volumeProfiles: cfg.VolumeProfiles,
 		shaper:         shaper,
 	}
@@ -616,6 +648,8 @@ func (b *Bind) Close() error {
 	b.coverMu.Lock()
 	b.coverGen++
 	b.coverMu.Unlock()
+	b.resetFragments()
+	b.resetParanoid()
 	return b.getCarrier().Close()
 }
 
@@ -629,6 +663,8 @@ func (b *Bind) Wipe() {
 	b.coverGen++
 	b.coverMu.Unlock()
 	b.coverSendMu.Lock()
+	b.resetFragments()
+	b.resetParanoid()
 	if b.cache != nil {
 		b.cache.wipe()
 	}
@@ -786,6 +822,24 @@ func (b *Bind) ParseEndpoint(s string) (conn.Endpoint, error) {
 
 // Send wraps every buffer into a DTL packet and writes it to the peer.
 func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
+	return b.sendLanes(bufs, ep, nil)
+}
+
+// SendLanes is Send with an optional per-buffer inner-flow lane hash. Carriers
+// that support lanes (Nginx-first HTTPCarrier) route each buffer through the
+// outer session selected by its lane; other carriers ignore the hints.
+func (b *Bind) SendLanes(bufs [][]byte, ep conn.Endpoint, lanes []uint32) error {
+	if lanes != nil && len(lanes) != len(bufs) {
+		return fmt.Errorf("dtl: SendLanes got %d lanes for %d buffers", len(lanes), len(bufs))
+	}
+	return b.sendLanes(bufs, ep, lanes)
+}
+
+type laneSender interface {
+	SendToLane(pkt []byte, addr netip.AddrPort, lane uint32) error
+}
+
+func (b *Bind) sendLanes(bufs [][]byte, ep conn.Endpoint, lanes []uint32) error {
 	b.slotMu.Lock()
 	defer b.slotMu.Unlock()
 	e, ok := ep.(*Endpoint)
@@ -839,6 +893,20 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 	b.lastSend.Store(now.UnixNano())
 	b.noteCoverSend(e.AddrPort, e.local)
 
+	if b.cfg.Paranoid.Enabled && !b.routesTCP(e.AddrPort) {
+		for _, buf := range bufs {
+			b.sentSinceMark.Add(uint64(len(buf)))
+			b.paranoidEnqueueLocked(buf)
+		}
+		return nil
+	}
+
+	laneAware := false
+	if _, ok := b.getCarrier().(laneSender); ok {
+		laneAware = true
+	}
+	curLane := uint32(0)
+
 	batchPtr := b.sendBatchPool.Get().(*[][]byte)
 	batch := (*batchPtr)[:0]
 	defer func() {
@@ -873,6 +941,13 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 		return err
 	}
 	enqueue := func(pkt []byte) error {
+		if laneAware {
+			c := b.getCarrier()
+			if ls, ok := c.(laneSender); ok {
+				return ls.SendToLane(pkt, dst, curLane)
+			}
+			return c.SendTo(pkt, dst)
+		}
 		batch = append(batch, pkt)
 		if len(batch) >= conn.IdealBatchSize {
 			return flush()
@@ -882,12 +957,18 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 
 	dst = b.sendDestination(e.AddrPort, keys)
 
-	for _, buf := range bufs {
+	for bi, buf := range bufs {
+		curLane = 0
+		if lanes != nil && bi < len(lanes) {
+			curLane = lanes[bi]
+		}
 		b.sentSinceMark.Add(uint64(len(buf)))
 		// The session init packet must be the first datagram of a fresh
 		// 5-tuple so its low-popcount padding (GFW Ex1) covers the flow's
 		// first payload; compact decoy burst packets follow it.
 		if b.initPending.Swap(false) {
+			savedLane := curLane
+			curLane = 0
 			initPkt, err := b.seal(keys, b.seq.Add(1)-1, FlagDecoy, nil, true)
 			if err != nil {
 				return err
@@ -895,8 +976,11 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 			if err := enqueue(initPkt); err != nil {
 				return err
 			}
+			curLane = savedLane
 		}
 		if b.cfg.DecoyBurst > 0 && isHandshakeInitiation(buf) && b.claimHandshakeBurst() {
+			savedLane := curLane
+			curLane = 0
 			for i := 0; i < b.cfg.DecoyBurst; i++ {
 				decoy, err := b.seal(keys, b.seq.Add(1)-1, FlagDecoy, nil, false)
 				if err != nil {
@@ -906,9 +990,9 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 					return err
 				}
 			}
+			curLane = savedLane
 		}
-		seq := b.seq.Add(1) - 1
-		pkt, err := b.seal(keys, seq, FlagData, buf, false)
+		pkts, seq, err := b.sealDataPayloads(keys, buf, !b.routesTCP(e.AddrPort))
 		if err != nil {
 			return err
 		}
@@ -925,10 +1009,12 @@ func (b *Bind) Send(bufs [][]byte, ep conn.Endpoint) error {
 				time.Sleep(delay)
 			}
 		}
-		if err := enqueue(pkt); err != nil {
-			return err
+		for _, pkt := range pkts {
+			if err := enqueue(pkt); err != nil {
+				return err
+			}
+			b.bytesOnPair.Add(uint64(len(pkt)))
 		}
-		b.bytesOnPair.Add(uint64(len(pkt)))
 		if b.shaper != nil && !b.usingTCP() && len(buf) >= 512 && seq%23 == 0 {
 			// Rare compact decoy inside an active flow (both directions),
 			// mirroring real ACK/control packets and keeping pkt_len_min /
@@ -1384,16 +1470,38 @@ func (b *Bind) activeTrafficProfileFor(size int) *TrafficProfile {
 // seal wraps a WireGuard payload into an outer protocol header, an encrypted
 // DTL header, the payload itself and confabulation padding.
 func (b *Bind) seal(keys EpochKeys, seq uint64, flags uint8, payload []byte, init bool) ([]byte, error) {
+	return b.sealPacket(keys, seq, flags, payload, init, b.cfg.MaxPacketSize, 0, false)
+}
+
+// sealPacket is seal with an explicit outer cap. fixedTarget > 0 forces an
+// exact packet size (paranoid constant-profile mode); raw skips profile
+// padding inflation (used for fragments). The outer packet never exceeds
+// maxOuter.
+func (b *Bind) sealPacket(keys EpochKeys, seq uint64, flags uint8, payload []byte, init bool, maxOuter int, fixedTarget int, raw bool) ([]byte, error) {
+	if maxOuter <= 0 || maxOuter > b.cfg.MaxPacketSize {
+		maxOuter = b.cfg.MaxPacketSize
+	}
 	d := b.currentDisguise()
 	headerLen := d.HeaderLen(init)
 	base := headerLen + HeaderSize + len(payload)
-	if base > b.cfg.MaxPacketSize {
-		return nil, fmt.Errorf("%w: %d > %d", ErrPacketTooLarge, base, b.cfg.MaxPacketSize)
+	if base > maxOuter {
+		return nil, fmt.Errorf("%w: %d > %d", ErrPacketTooLarge, base, maxOuter)
 	}
 	target := base
 	rng := packetRNG(keys, seq)
 	compactDecoy := flags == FlagDecoy && !init
-	if compactDecoy {
+	switch {
+	case fixedTarget > 0:
+		if fixedTarget < base {
+			return nil, fmt.Errorf("%w: fixed target %d < base %d", ErrPacketTooLarge, fixedTarget, base)
+		}
+		target = fixedTarget
+		if target > maxOuter {
+			target = maxOuter
+		}
+	case raw:
+		// Fragment carries no profile inflation; keep it compact.
+	case compactDecoy:
 		// Compact ACK/STUN-sized cover/decoy packet: keep the outer header
 		// and add only a small 0..(52-base) jitter (<=94 B on the wire with
 		// IPv4+UDP headers). Never inflate it to a profile bulk size.
@@ -1401,22 +1509,22 @@ func (b *Bind) seal(keys EpochKeys, seq uint64, flags uint8, payload []byte, ini
 		if base <= compactMax {
 			target = base + rng.Intn(compactMax-base+1)
 		}
-	} else if init {
+	case init:
 		// Session init packets keep their protocol-defined minimum size; no
 		// bulk-profile inflation (GFW Ex1 low-popcount padding is added in
 		// the build loop below).
 		if m := d.MinSessionInitSize(); target < m {
 			target = m
 		}
-		if target > b.cfg.MaxPacketSize {
-			target = b.cfg.MaxPacketSize
+		if target > maxOuter {
+			target = maxOuter
 		}
 		if capper, ok := d.(sessionInitCapper); ok {
 			if max := capper.MaxSessionInitSize(); max > 0 && target > max {
 				target = max
 			}
 		}
-	} else {
+	default:
 		prof := b.activeTrafficProfileFor(base)
 		if prof != nil {
 			if base < 512 {
@@ -1437,22 +1545,28 @@ func (b *Bind) seal(keys EpochKeys, seq uint64, flags uint8, payload []byte, ini
 				}
 			}
 		}
-		if target > b.cfg.MaxPacketSize {
-			target = b.cfg.MaxPacketSize
+		if target > maxOuter {
+			target = maxOuter
 		}
 	}
 	// STUN Message Length must be a multiple of four in every form,
 	// including compact decoys and control packets.
 	if al, ok := d.(sizeAligner); ok {
-		if aligned := al.AlignSize(target); aligned <= b.cfg.MaxPacketSize {
+		if aligned := al.AlignSize(target); aligned <= maxOuter {
 			target = aligned
 		}
 	}
-	maxTarget := b.cfg.MaxPacketSize
+	maxTarget := maxOuter
 	if capper, ok := d.(sessionInitCapper); ok && init {
 		if max := capper.MaxSessionInitSize(); max > 0 && max < maxTarget {
 			maxTarget = max
 		}
+	}
+	if target > maxTarget {
+		target = maxTarget
+	}
+	if target < base {
+		return nil, fmt.Errorf("%w: target %d < base %d", ErrPacketTooLarge, target, base)
 	}
 	for attempt := 0; attempt < 5; attempt++ {
 		var outer []byte
@@ -1513,6 +1627,72 @@ func (b *Bind) seal(keys EpochKeys, seq uint64, flags uint8, payload []byte, ini
 	return nil, fmt.Errorf("dtl: disguise %s init packet popcount loop exhausted", d.Name())
 }
 
+// sealDataPayloads seals one WireGuard payload, splitting it into authenticated
+// fragments when the outer UDP cap is lower than the required packet size.
+// It returns the sealed packets and the first sequence number used.
+func (b *Bind) sealDataPayloads(keys EpochKeys, payload []byte, allowFragment bool) ([][]byte, uint64, error) {
+	capSize := 0
+	if allowFragment && b.cfg.FragmentMaxPacketSize > 0 {
+		capSize = b.cfg.FragmentMaxPacketSize
+		if capSize > b.cfg.MaxPacketSize {
+			capSize = b.cfg.MaxPacketSize
+		}
+		if d := b.currentDisguise(); capSize > maxDisguisePacket(d) {
+			capSize = maxDisguisePacket(d)
+		}
+	}
+	if capSize <= 0 {
+		seq := b.seq.Add(1) - 1
+		pkt, err := b.seal(keys, seq, FlagData, payload, false)
+		return [][]byte{pkt}, seq, err
+	}
+	d := b.currentDisguise()
+	headerLen := d.HeaderLen(false)
+	if headerLen+HeaderSize+len(payload) <= capSize {
+		seq := b.seq.Add(1) - 1
+		pkt, err := b.sealPacket(keys, seq, FlagData, payload, false, capSize, 0, false)
+		return [][]byte{pkt}, seq, err
+	}
+	if len(payload) > maxFragmentOrigSize {
+		return nil, 0, fmt.Errorf("%w: payload %d cannot be fragmented", ErrPacketTooLarge, len(payload))
+	}
+	// Reserve 4 bytes for possible STUN/other size alignment.
+	chunkCap := capSize - headerLen - HeaderSize - FragmentHeaderSize - 4
+	if chunkCap <= 0 {
+		return nil, 0, fmt.Errorf("%w: outer cap %d too small for fragmentation", ErrPacketTooLarge, capSize)
+	}
+	total := (len(payload) + chunkCap - 1) / chunkCap
+	if total < 2 || total > maxFragmentCount {
+		return nil, 0, fmt.Errorf("%w: need %d fragments (max %d)", ErrPacketTooLarge, total, maxFragmentCount)
+	}
+	baseSeq := b.seq.Add(uint64(total)) - uint64(total)
+	msgID := b.fragID.Add(1)
+	out := make([][]byte, 0, total)
+	for i := 0; i < total; i++ {
+		off := i * chunkCap
+		end := off + chunkCap
+		if end > len(payload) {
+			end = len(payload)
+		}
+		hdr := encodeFragmentHeader(fragmentHeader{
+			MsgID:   msgID,
+			OrigLen: uint16(len(payload)),
+			Offset:  uint16(off),
+			Index:   uint8(i),
+			Total:   uint8(total),
+		})
+		fragPayload := make([]byte, FragmentHeaderSize+end-off)
+		copy(fragPayload, hdr)
+		copy(fragPayload[FragmentHeaderSize:], payload[off:end])
+		pkt, err := b.sealPacket(keys, baseSeq+uint64(i), FlagFragment, fragPayload, false, capSize, 0, true)
+		if err != nil {
+			return nil, 0, err
+		}
+		out = append(out, pkt)
+	}
+	return out, baseSeq, nil
+}
+
 // openPacket tries the three epochs of the receive window and, for each, all
 // disguises in the pool. It returns the first packet whose AuthTag validates.
 func (b *Bind) openPacket(pkt []byte, addr netip.AddrPort) (inner []byte, epochID uint64, ok bool) {
@@ -1550,6 +1730,13 @@ func (b *Bind) openPacket(pkt []byte, addr netip.AddrPort) (inner []byte, epochI
 		if fields.Flags == FlagTimeSyncReq || fields.Flags == FlagTimeSyncResp {
 			b.handleTimeSync(addr, fields.Flags, pkt[start:end])
 			// Authenticated and consumed: deliver an empty payload.
+			return pkt[start:start], id, true
+		}
+		if fields.Flags == FlagFragment {
+			if reassembled := b.reassembleFragment(addr, pkt[start:end]); len(reassembled) > 0 {
+				return reassembled, id, true
+			}
+			// Incomplete fragment: authenticated and consumed for now.
 			return pkt[start:start], id, true
 		}
 		return pkt[start:end], id, true
@@ -1863,6 +2050,16 @@ func (d *dualCarrier) Receive(bufs [][]byte, sizes []int, eps []conn.Endpoint) (
 
 func (d *dualCarrier) SendTo(pkt []byte, addr netip.AddrPort) error {
 	if d.usesTCP(addr) {
+		return d.stream.SendTo(pkt, addr)
+	}
+	return d.udp.SendTo(pkt, addr)
+}
+
+func (d *dualCarrier) SendToLane(pkt []byte, addr netip.AddrPort, lane uint32) error {
+	if d.usesTCP(addr) {
+		if ls, ok := d.stream.(laneSender); ok {
+			return ls.SendToLane(pkt, addr, lane)
+		}
 		return d.stream.SendTo(pkt, addr)
 	}
 	return d.udp.SendTo(pkt, addr)

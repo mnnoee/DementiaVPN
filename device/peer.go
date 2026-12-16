@@ -114,6 +114,14 @@ func (device *Device) NewPeer(pk NoisePublicKey) (*Peer, error) {
 }
 
 func (peer *Peer) SendBuffers(buffers [][]byte) error {
+	return peer.sendBuffers(buffers, nil)
+}
+
+func (peer *Peer) SendBuffersLanes(buffers [][]byte, lanes []uint32) error {
+	return peer.sendBuffers(buffers, lanes)
+}
+
+func (peer *Peer) sendBuffers(buffers [][]byte, lanes []uint32) error {
 	peer.device.net.RLock()
 	defer peer.device.net.RUnlock()
 
@@ -133,7 +141,16 @@ func (peer *Peer) SendBuffers(buffers [][]byte) error {
 	}
 	peer.endpoint.Unlock()
 
-	err := peer.device.net.bind.Send(buffers, endpoint)
+	var err error
+	if len(lanes) == len(buffers) {
+		if lb, ok := peer.device.net.bind.(conn.FlowLaneBind); ok {
+			err = lb.SendLanes(buffers, endpoint, lanes)
+		} else {
+			err = peer.device.net.bind.Send(buffers, endpoint)
+		}
+	} else {
+		err = peer.device.net.bind.Send(buffers, endpoint)
+	}
 	if err == nil {
 		var totalLen uint64
 		for _, b := range buffers {
