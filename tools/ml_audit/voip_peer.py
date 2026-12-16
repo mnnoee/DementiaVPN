@@ -42,6 +42,8 @@ class Session:
         self.last_seen = time.monotonic()
         self.recv_frames = 0
         self.stop = threading.Event()
+        self.target_count = None
+        self.sent_count = 0
         h = hashlib.sha1(repr(addr).encode()).digest()
         off = int.from_bytes(h[:4], "big") % max(1, len(audio) - 160)
         self.offset = off
@@ -56,9 +58,13 @@ class Session:
         ssrc = 0x51560000 ^ (self.addr[1] & 0xFFFF)
         next_t = time.monotonic()
         n = len(self.audio)
-        while not self.stop.is_set() and not stop_event.is_set():
+        while not stop_event.is_set():
             now = time.monotonic()
-            if now - self.last_seen > 0.06:
+            if self.stop.is_set():
+                if self.target_count is not None and self.sent_count >= self.target_count:
+                    break
+                # marker arrived: finish reaching the marker sequence count
+            elif now - self.last_seen > 0.06:
                 break
             delay = next_t - now
             if delay > 0:
@@ -74,6 +80,7 @@ class Session:
                 sock.sendto(hdr + payload, self.addr)
             except OSError:
                 break
+            self.sent_count += 1
             seq += 1
             ts = (ts + 160) & 0xFFFFFFFF
             next_t += 0.02
@@ -129,7 +136,12 @@ def main():
                 sess.thread.start()
             sess.last_seen = time.monotonic()
             sess.recv_frames += 1
-            if data[1] & 0x80:  # RTP marker: stop the return stream with the call
+            if data[1] & 0x80:  # RTP marker: stop after sending the final frame
+                try:
+                    mseq = struct.unpack("!H", data[2:4])[0]
+                except Exception:
+                    mseq = 249
+                sess.target_count = mseq + 1
                 sess.stop.set()
             with stats_lock:
                 stats["recv_frames"] += 1
