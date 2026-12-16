@@ -194,4 +194,4 @@ sudo ./tools/killswitch/dementia-killswitch.sh stop
 - **Нет рукопожатия:** проверьте, что `secret_hex` одинаковый на обеих сторонах, часы не расходятся сильнее ±60 с (или включите `[dtl.vrtc] nts_bootstrap = true`), а `dementia-xdp` повешен именно на внешний интерфейс сервера.
 - **Интернет через туннель «висит» на больших ответах:** проверьте `mtu 1280` на `wg0`/`wg1` и правило TCP MSS clamping на сервере.
 - **Nginx отдаёт `502 Bad Gateway` на пути туннеля:** проверьте права на `/run/dementia-http.sock` (пользователь Nginx `www-data` должен иметь доступ на чтение/запись к сокету).
-- **Все параметры TOML** подробно описаны в [ARCHITECTURE.md](../ARCHITECTURE.md#4-справочник-конфигурации-toml).
+- **Все параметры TOML** подробно описаны в [ARCHITECTURE.md](ARCHITECTURE.md#4-справочник-конфигурации-toml).
