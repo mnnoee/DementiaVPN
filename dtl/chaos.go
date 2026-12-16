@@ -47,12 +47,14 @@ func (b *Bind) runBackground(done <-chan struct{}) {
 	}
 	watchdog := time.NewTicker(50 * time.Millisecond)
 	defer watchdog.Stop()
-	var paranoidTicker *time.Ticker
+	var paranoidTimer *time.Timer
 	var paranoidC <-chan time.Time
+	var nextParanoid time.Time
 	if b.cfg.Paranoid.Enabled {
-		paranoidTicker = time.NewTicker(b.cfg.Paranoid.Interval)
-		paranoidC = paranoidTicker.C
-		defer paranoidTicker.Stop()
+		nextParanoid = time.Now().Add(b.paranoidNextInterval())
+		paranoidTimer = time.NewTimer(time.Until(nextParanoid))
+		paranoidC = paranoidTimer.C
+		defer paranoidTimer.Stop()
 	}
 	for {
 		select {
@@ -65,6 +67,14 @@ func (b *Bind) runBackground(done <-chan struct{}) {
 			b.slotMu.Lock()
 			b.paranoidTickLocked()
 			b.slotMu.Unlock()
+			// Advance an absolute deadline so ticker processing time and
+			// timer reset latency do not bias the average cadence.
+			nextParanoid = nextParanoid.Add(b.paranoidNextInterval())
+			delay := time.Until(nextParanoid)
+			if delay < 0 {
+				delay = 0
+			}
+			paranoidTimer.Reset(delay)
 		case <-watchdog.C:
 			b.slotMu.Lock()
 			b.maybeRotate(b.cache.currentKeys(b.now()))

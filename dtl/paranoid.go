@@ -1,6 +1,10 @@
 package dtl
 
-import "time"
+import (
+	cryptorand "crypto/rand"
+	"encoding/binary"
+	"time"
+)
 
 // ParanoidConfig configures the constant-profile UDP shaper.
 //
@@ -12,6 +16,7 @@ import "time"
 type ParanoidConfig struct {
 	Enabled    bool
 	Interval   time.Duration
+	Jitter     time.Duration // per-tick uniform jitter +/- Jitter (0 disables)
 	PacketSize int
 	MaxQueue   int // max queued WG payloads (default 512)
 	MaxQueueB  int // max queued bytes (default 1 MiB)
@@ -49,6 +54,33 @@ func (c *ParanoidConfig) normalize(maxPacket, fragmentCap int) {
 	if c.MaxQueueB <= 0 {
 		c.MaxQueueB = defaultParanoidQueueBytes
 	}
+	if c.Jitter < 0 {
+		c.Jitter = 0
+	}
+	if c.Jitter > c.Interval/2 {
+		c.Jitter = c.Interval / 2
+	}
+}
+
+// paranoidNextInterval returns the delay to the next scheduled slot. With
+// Jitter > 0 each interval is uniformly perturbed by +/-Jitter so the outer
+// cadence has realistic timer jitter instead of an exact 20.000 ms grid.
+func (b *Bind) paranoidNextInterval() time.Duration {
+	iv := b.cfg.Paranoid.Interval
+	j := b.cfg.Paranoid.Jitter
+	if j <= 0 {
+		return iv
+	}
+	var buf [4]byte
+	if _, err := cryptorand.Read(buf[:]); err != nil {
+		return iv
+	}
+	span := uint64(2*j) + 1
+	off := time.Duration(binary.BigEndian.Uint32(buf[:])%uint32(span)) - j
+	if iv+off < time.Millisecond {
+		return time.Millisecond
+	}
+	return iv + off
 }
 
 type paranoidPending struct {

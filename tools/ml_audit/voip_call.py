@@ -9,6 +9,7 @@ import argparse
 import hashlib
 import json
 import os
+import random
 import socket
 import struct
 import threading
@@ -20,7 +21,14 @@ def run_call(idx, wave, args, audio, results, lock):
     sock.bind(("0.0.0.0", 0))
     sock.setblocking(False)
     sport = sock.getsockname()[1]
-    n = max(1, int(round(args.duration / 0.02)))
+    rng = random.Random(args.seed * 100003 + wave * 1009 + idx)
+    if args.duration_list:
+        dur = rng.choice(args.duration_list)
+    elif args.duration_max > args.duration_min > 0:
+        dur = rng.uniform(args.duration_min, args.duration_max)
+    else:
+        dur = args.duration
+    n = max(1, int(round(dur / 0.02)))
     off = (idx * 160 + wave * 160 + 12) % max(1, len(audio) - 160)
     ssrc = 0x44440000 + idx + wave * 1000
     sent = recv = 0
@@ -78,12 +86,19 @@ def main():
     ap.add_argument("--port", type=int, default=5004)
     ap.add_argument("--file", required=True)
     ap.add_argument("--duration", type=float, default=5.0)
+    ap.add_argument("--duration-min", type=float, default=0.0)
+    ap.add_argument("--duration-max", type=float, default=0.0)
+    ap.add_argument("--duration-list-file", default="")
+    ap.add_argument("--duration-list", type=float, nargs="*", default=[])
     ap.add_argument("--flows", type=int, default=20)
     ap.add_argument("--waves", type=int, default=1)
     ap.add_argument("--gap", type=float, default=0.3)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out", default="")
     a = ap.parse_args()
+    if a.duration_list_file:
+        with open(a.duration_list_file) as f:
+            a.duration_list = [float(x) for x in f.read().split() if x.strip()]
     with open(a.file, "rb") as f:
         audio = f.read()
     results = []

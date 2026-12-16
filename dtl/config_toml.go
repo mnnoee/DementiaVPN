@@ -66,11 +66,12 @@ type TomlConfig struct {
 			Mode string `toml:"mode"`
 		} `toml:"volume_profile"`
 		Paranoid struct {
-			Enabled         bool `toml:"enabled"`
-			IntervalMS      int  `toml:"interval_ms"`
-			PacketSize      int  `toml:"packet_size"`
-			MaxQueuePackets int  `toml:"max_queue_packets"`
-			MaxQueueBytes   int  `toml:"max_queue_bytes"`
+			Enabled         bool    `toml:"enabled"`
+			IntervalMS      int     `toml:"interval_ms"`
+			JitterMS        float64 `toml:"jitter_ms"`
+			PacketSize      int     `toml:"packet_size"`
+			MaxQueuePackets int     `toml:"max_queue_packets"`
+			MaxQueueBytes   int     `toml:"max_queue_bytes"`
 		} `toml:"paranoid"`
 		VRTC struct {
 			Enabled         bool     `toml:"enabled"`
@@ -423,9 +424,13 @@ func BindConfigFromTOML(path string) ([]byte, BindConfig, error) {
 	if par.Enabled && par.IntervalMS < 0 {
 		return nil, BindConfig{}, fmt.Errorf("dtl: paranoid.interval_ms must be positive")
 	}
+	if par.Enabled && par.JitterMS < 0 {
+		return nil, BindConfig{}, fmt.Errorf("dtl: paranoid.jitter_ms must be non-negative")
+	}
 	cfg.Paranoid = ParanoidConfig{
 		Enabled:    par.Enabled,
 		Interval:   time.Duration(par.IntervalMS) * time.Millisecond,
+		Jitter:     time.Duration(par.JitterMS * float64(time.Millisecond)),
 		PacketSize: par.PacketSize,
 		MaxQueue:   par.MaxQueuePackets,
 		MaxQueueB:  par.MaxQueueBytes,

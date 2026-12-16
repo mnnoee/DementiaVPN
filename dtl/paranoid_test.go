@@ -204,6 +204,7 @@ interval_ms = 25
 packet_size = 180
 max_queue_packets = 64
 max_queue_bytes = 65536
+jitter_ms = 0.5
 `
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
@@ -213,6 +214,7 @@ max_queue_bytes = 65536
 		t.Fatal(err)
 	}
 	if !cfg.Paranoid.Enabled || cfg.Paranoid.Interval != 25*time.Millisecond ||
+		cfg.Paranoid.Jitter != 500*time.Microsecond ||
 		cfg.Paranoid.PacketSize != 180 || cfg.Paranoid.MaxQueue != 64 ||
 		cfg.Paranoid.MaxQueueB != 65536 {
 		t.Fatalf("unexpected paranoid config: %+v", cfg.Paranoid)
@@ -251,5 +253,22 @@ func TestParanoidSuppressesReverseCover(t *testing.T) {
 	b.coverMu.Unlock()
 	if n != 0 {
 		t.Fatalf("paranoid mode scheduled %d reverse-cover decoys", n)
+	}
+}
+
+func TestParanoidJitterBounds(t *testing.T) {
+	cfg := testBindConfig()
+	cfg.Paranoid = ParanoidConfig{Enabled: true, Interval: 20 * time.Millisecond, Jitter: 500 * time.Microsecond, PacketSize: 172}
+	b := NewBind(testSecret(), cfg)
+	seen := map[time.Duration]bool{}
+	for i := 0; i < 200; i++ {
+		d := b.paranoidNextInterval()
+		if d < 19500*time.Microsecond || d > 20500*time.Microsecond {
+			t.Fatalf("jittered interval %v outside [19.5,20.5]ms", d)
+		}
+		seen[d] = true
+	}
+	if len(seen) < 20 {
+		t.Fatalf("jitter produced only %d distinct intervals", len(seen))
 	}
 }
