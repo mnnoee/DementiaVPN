@@ -1,77 +1,67 @@
-# Go Implementation of [WireGuard](https://www.wireguard.com/)
+# DementiaVPN (DTL)
 
-This is an implementation of WireGuard in Go.
+> [!CAUTION]
+> **Не используйте это как свой первый или основной VPN.** Если вам нужен стабильный, предсказуемый и проверенный VPN для повседневной работы — ставьте ванильный **WireGuard** или **NetBird**.
+>
+> **Назначение проекта:** DementiaVPN создаётся в первую очередь **для локальных тестовых стендов и изучения работы DPI-систем** (сигнатурных, поведенческих и ML-классификаторов). Проект находится в экспериментальном/тестовом режиме, не проходил независимого аудита безопасности и содержит известные недоработки, часть из которых пока не планируется к исправлению (см. [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)).
+>
+> **Юридическое замечание:** инструменты обфускации и анализа обхода DPI могут регулироваться или ограничиваться законами конкретных стран. Используйте проект только в рамках применимого законодательства и на собственных тестовых стендах.
 
-## Usage
+**DementiaVPN** (`/dɪˈmenʃə/`) — экспериментальный форк [`WireGuard/wireguard-go`](https://git.zx2c4.com/wireguard-go) с полиморфным транспортным слоем **DTL (Dementia Transport Layer)**, подключённым через штатный интерфейс `conn.Bind`. Криптоядро WireGuard (`Noise_IKpsk2`) не модифицировалось.
 
-Most Linux kernel WireGuard users are used to adding an interface with `ip link add wg0 type wireguard`. With wireguard-go, instead simply run:
+---
 
+## Зачем это нужно и как устроено в двух словах
+
+Обычные обфускаторы задают статичные параметры (фиксированный порт, постоянный мусор перед хендшейком). DementiaVPN проверяет обратную гипотезу: можно ли на уровне `conn.Bind` и eBPF непрерывно менять внешнее поведение туннеля, не трогая криптографию WireGuard:
+
+- **Эпохи (`EpochEngine` + `VirtualClock` / `NTS`):** каждые 30–90 секунд из общего секрета через `HKDF-SHA256` выводятся новый ключ заголовка DTL, порт, профиль мимикрии и зерно паддинга; скользящее окно `[-1, 0, +1]` и виртуальные часы переживают рассинхрон времени.
+- **UDP-зоопарк (`Disguise`) + eBPF XDP/TC:** 18 профилей (`QUIC`, `STUN`, `DTLS`, `RTP`, `DNS`, `NTP` и др.), фиксация профиля на 5-tuple, `dementia-xdp` с 65536-битным порт-битмапом и rate-limit в ядре, адаптивный byte-budget hopping (сжимается при детекте 16-KiB квоты), `reverse_cover_ms` против односторонних потоков и low-popcount init-паддинг.
+- **Nginx-first HTTP/HTTPS-зоопарк (TCP fallback):** порты `:80` и `:443` держит **только Nginx** на основном домене; `dementia` сидит позади на UNIX-сокете и ротирует 4 HTTP-профиля (`SplitHTTP`, `gRPC/H2`, `chunked polling`, `WebSocket`) поверх `uTLS`.
+- **Дополнительные эксперименты:** Multi-IP пул, эфемерные сессии WG в RAM (`ephemeral/` + `control/`), off-heap `mmap`/`mlock` для ключей и `nftables` kill switch.
+
+> [!NOTE]
+> **О сложности реализации:** в проекте намеренно собрано очень много движущихся частей (эпохи, виртуальные часы, 18 профилей, шейпер, quota-FSM, 4 HTTP-профиля, `uTLS`, Multi-IP, eBPF, эфемерные ключи). В реальной жизни обфускаторы чаще всего ломаются не на бумажном дизайне, а на багах на стыке компонентов — чем сложнее система, тем выше риск незамеченного side-channel. Подробнее — в [docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md).
+
+---
+
+## О лабораторных замерах (и как к ним относиться)
+
+Ниже — **грубые ориентиры**, полученные на нашем локальном изолированном Proxmox-стенде (двойной NAT + CGNAT + выделенный DPI-узел). К любым лабораторным цифрам в README стоит относиться со здоровым скепсисом: они зависят от железа, ядра Linux, нагрузки и версий анализаторов. Все скрипты для самостоятельного воспроизведения на собственном стенде лежат в `tools/` (`tools/ml_audit/`, `tools/dpi_audit/`, `tools/zeek/`).
+
+- **Пропускная способность (на виртуальных машинах):** порядок величин ~190–330 Мбит/с по UDP (с батчами `sendmmsg`/`recvmmsg` заметно быстрее одиночных syscall), ~140 Мбит/с по IPv6, ~190–290 Мбит/с через Nginx-first HTTP/HTTPS. При жёсткой ротации 8–11 KiB скорость заметно падает.
+- **Интерактивность и квоты:** отдельная `prioQueue` для мелких пакетов убирает потерю пингов под bulk-нагрузкой в TCP; адаптивный hopping позволяет переживать искусственную 16-KiB квоту на UDP-поток (в отличие от статичных UDP-туннелей, которые на ней встают).
+- **Сигнатурные и эвристические DPI (`nDPI 6.1`, `Suricata 7 + ET Open`, `Zeek`, проверки эвристик GFW):** в наших стендовых прогонах WireGuard не определялся, алертов и блокировок по первым байтам не было, `JARM`/`JA3S` совпадали с Nginx.
+- **Шейпинг и ML (`CICFlowMeter` + `RandomForest` / `GBDT` / `FlowPic`):** честно — **супервизорный ML, обученный прямо на чистом и туннельном трафике одного и того же стенда, стабильно отличает DementiaVPN (`AUC` близок к `1.0`)**. Контрольный прогон **Xray-core (REALITY и XHTTP)** на том же стенде дал ровно такую же разделимость (`1.0`). Ablation-проверка показала, что это не одна «утечка», а фундаментальный многомерный сдвиг мультиплексированного туннеля.
+
+---
+
+## Путеводитель по документации
+
+| Файл | Для чего нужен | Что внутри |
+| --- | --- | --- |
+| **[docs/QUICKSTART.md](docs/QUICKSTART.md)** | Быстрый старт на тестовом стенде | Сборка `dementia` и `dementia-xdp`, генерация ключей, минимальный рабочий UDP-туннель за 5 минут, подключение Nginx-first, kill switch, типовые грабли. |
+| **[docs/PCAP_AND_PROFILES.md](docs/PCAP_AND_PROFILES.md)** | Работа с PCAP и базой профилей | Как снять свои эталонные PCAP (`tcpdump`), собрать `profiles.db.json` через `tools/dementia_gen.py`, отредактировать профили руками и прогнать локальные скрипты аудита (`tools/dpi_audit/`, `tools/zeek/`, `tools/ml_audit/`). |
+| **[docs/KNOWN_ISSUES.md](docs/KNOWN_ISSUES.md)** | Честный список косяков и ограничений | Известные баги, компромиссы, риски сложности и пункты, которые **пока не планируются к исправлению**. |
+| **[ARCHITECTURE.md](ARCHITECTURE.md)** | Полное инженерное руководство | Схемы (Mermaid), карта кода, пошаговый путь пакета (UDP / Nginx-first / Multi-IP), обоснование решений и отвергнутых альтернатив, полный справочник TOML, модель угроз. |
+
+---
+
+## Быстрая сборка
+
+```bash
+go build -o dementia .
+go test ./... -race -count=1
+
+# Опционально (Linux): eBPF XDP/TC мультиплексор портов
+clang -O2 -g -target bpf -c bpf/xdp_redirect.c -o bpf/xdp_redirect.o
+go build -o dementia-xdp ./cmd/dementia-xdp
 ```
-$ wireguard-go wg0
-```
 
-This will create an interface and fork into the background. To remove the interface, use the usual `ip link del wg0`, or if your system does not support removing interfaces directly, you may instead remove the control socket via `rm -f /var/run/wireguard/wg0.sock`, which will result in wireguard-go shutting down.
+Дальнейшие шаги по настройке сервера, клиента, Nginx и снятию PCAP — в [docs/QUICKSTART.md](docs/QUICKSTART.md) и [docs/PCAP_AND_PROFILES.md](docs/PCAP_AND_PROFILES.md).
 
-To run wireguard-go without forking to the background, pass `-f` or `--foreground`:
+---
 
-```
-$ wireguard-go -f wg0
-```
+## Лицензия
 
-When an interface is running, you may use [`wg(8)`](https://git.zx2c4.com/wireguard-tools/about/src/man/wg.8) to configure it, as well as the usual `ip(8)` and `ifconfig(8)` commands.
-
-To run with more logging you may set the environment variable `LOG_LEVEL=debug`.
-
-## Platforms
-
-### Linux
-
-This will run on Linux; however you should instead use the kernel module, which is faster and better integrated into the OS. See the [installation page](https://www.wireguard.com/install/) for instructions.
-
-### macOS
-
-This runs on macOS using the utun driver. It does not yet support sticky sockets, and won't support fwmarks because of Darwin limitations. Since the utun driver cannot have arbitrary interface names, you must either use `utun[0-9]+` for an explicit interface name or `utun` to have the kernel select one for you. If you choose `utun` as the interface name, and the environment variable `WG_TUN_NAME_FILE` is defined, then the actual name of the interface chosen by the kernel is written to the file specified by that variable.
-
-### Windows
-
-This runs on Windows, but you should instead use it from the more [fully featured Windows app](https://git.zx2c4.com/wireguard-windows/about/), which uses this as a module.
-
-### FreeBSD
-
-This will run on FreeBSD. It does not yet support sticky sockets. Fwmark is mapped to `SO_USER_COOKIE`.
-
-### OpenBSD
-
-This will run on OpenBSD. It does not yet support sticky sockets. Fwmark is mapped to `SO_RTABLE`. Since the tun driver cannot have arbitrary interface names, you must either use `tun[0-9]+` for an explicit interface name or `tun` to have the program select one for you. If you choose `tun` as the interface name, and the environment variable `WG_TUN_NAME_FILE` is defined, then the actual name of the interface chosen by the kernel is written to the file specified by that variable.
-
-## Building
-
-This requires an installation of the latest version of [Go](https://go.dev/).
-
-```
-$ git clone https://git.zx2c4.com/wireguard-go
-$ cd wireguard-go
-$ make
-```
-
-## License
-
-    Copyright (C) 2017-2025 WireGuard LLC. All Rights Reserved.
-    
-    Permission is hereby granted, free of charge, to any person obtaining a copy of
-    this software and associated documentation files (the "Software"), to deal in
-    the Software without restriction, including without limitation the rights to
-    use, copy, modify, merge, publish, distribute, sublicense, and/or sell copies
-    of the Software, and to permit persons to whom the Software is furnished to do
-    so, subject to the following conditions:
-    
-    The above copyright notice and this permission notice shall be included in all
-    copies or substantial portions of the Software.
-    
-    THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-    IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-    FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-    AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-    LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-    OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-    SOFTWARE.
+Основано на [`WireGuard/wireguard-go`](https://git.zx2c4.com/wireguard-go) (Copyright (C) 2017–2025 WireGuard LLC, лицензия MIT — см. [LICENSE](LICENSE)).
