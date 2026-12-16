@@ -200,6 +200,19 @@ func (b *Bind) sendControlLocked(addr netip.AddrPort, flags uint8, payload []byt
 	keys := b.cache.currentKeys(b.now())
 	dst := b.sendDestination(addr, keys)
 	c := b.getCarrier()
+	if b.cfg.Paranoid.Enabled {
+		// Keep control packets at the constant-profile size; the background
+		// ticker emits the session init decoy in its own slot.
+		target := b.cfg.Paranoid.PacketSize
+		if d := b.currentDisguise(); maxDisguisePacket(d) > 0 && target > maxDisguisePacket(d) {
+			target = maxDisguisePacket(d)
+		}
+		pkt, err := b.sealPacket(keys, b.seq.Add(1)-1, flags, payload, false, target, target, true)
+		if err != nil {
+			return err
+		}
+		return c.SendTo(pkt, dst)
+	}
 	if b.initPending.Swap(false) {
 		initPkt, err := b.seal(keys, b.seq.Add(1)-1, FlagDecoy, nil, true)
 		if err != nil {

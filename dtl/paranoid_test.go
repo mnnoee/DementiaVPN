@@ -237,3 +237,19 @@ packet_size = 32
 		t.Fatal("paranoid packet_size below 64 accepted")
 	}
 }
+
+func TestParanoidSuppressesReverseCover(t *testing.T) {
+	cfg := testBindConfig()
+	cfg.Paranoid = ParanoidConfig{Enabled: true, Interval: time.Hour, PacketSize: 172}
+	cfg.ReverseCoverDelay = 5 * time.Millisecond
+	cfg.MultiIP = MultiIPConfig{Enabled: true, Role: "server"}
+	b := NewBind(testSecret(), cfg)
+	addr := netip.MustParseAddrPort("198.51.100.9:40000")
+	b.scheduleCoverDecoy(coverKey{addr: addr, local: netip.MustParseAddr("10.30.2.10")})
+	b.coverMu.Lock()
+	n := len(b.coverSeen)
+	b.coverMu.Unlock()
+	if n != 0 {
+		t.Fatalf("paranoid mode scheduled %d reverse-cover decoys", n)
+	}
+}

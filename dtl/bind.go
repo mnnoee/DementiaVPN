@@ -731,7 +731,9 @@ func (b *Bind) noteCoverSend(addr netip.AddrPort, local netip.Addr) {
 // scheduleCoverDecoy arms one encrypted decoy reply for a new authenticated
 // client 5-tuple if WireGuard itself sends nothing within the delay.
 func (b *Bind) scheduleCoverDecoy(key coverKey) {
-	if !b.isServerRole() || b.cfg.ReverseCoverDelay <= 0 {
+	if !b.isServerRole() || b.cfg.ReverseCoverDelay <= 0 || b.cfg.Paranoid.Enabled {
+		// Paranoid mode already emits a constant-size decoy every interval;
+		// an extra compact reverse-cover packet would break the flat profile.
 		return
 	}
 	now := time.Now()
